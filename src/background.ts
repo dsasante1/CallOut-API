@@ -46,13 +46,22 @@ const STORAGE_PREFIX = 'ovTab_';
 const storageKey = (tabId: number): string => `${STORAGE_PREFIX}${tabId}`;
 
 // In-memory cache. Lost on SW eviction, then rebuilt lazily from storage.session.
-const preservedByTab = new Map<number, Map<number, PreservedRequest>>();
+// Holds the load itself, so every caller waits for the same finished store: a
+// caller handed a half-loaded one would have its newer rows overwritten by the
+// older stored copies when the load landed.
+const preservedByTab = new Map<number, Promise<Map<number, PreservedRequest>>>();
 
-async function getTabStore(tabId: number): Promise<Map<number, PreservedRequest>> {
+function getTabStore(tabId: number): Promise<Map<number, PreservedRequest>> {
   let store = preservedByTab.get(tabId);
-  if (store) return store;
-  store = new Map();
-  preservedByTab.set(tabId, store);
+  if (!store) {
+    store = bgLoadTabStore(tabId);
+    preservedByTab.set(tabId, store);
+  }
+  return store;
+}
+
+async function bgLoadTabStore(tabId: number): Promise<Map<number, PreservedRequest>> {
+  const store = new Map<number, PreservedRequest>();
   try {
     const key = storageKey(tabId);
     const result = await chrome.storage.session.get(key);
@@ -66,6 +75,31 @@ async function getTabStore(tabId: number): Promise<Map<number, PreservedRequest>
     // storage.session unavailable — fall back to in-memory only for this SW lifetime.
   }
   return store;
+}
+
+// Every read-modify-write of a tab's store — saves, reads, clears, nav rows,
+// removal — runs one at a time in arrival order. Otherwise a clear could land
+// while a save was between reading the store and writing it back, and the save
+// would restore what the clear removed.
+const bgTabQueues = new Map<number, Promise<unknown>>();
+
+function withTab<T>(tabId: number, op: () => Promise<T>): Promise<T> {
+  const prev = bgTabQueues.get(tabId) ?? Promise.resolve();
+  const run = prev.then(op, op);
+  const tail = run.catch(() => { /* a failed op must not stall the tab's queue */ });
+  bgTabQueues.set(tabId, tail);
+  void tail.then(() => { if (bgTabQueues.get(tabId) === tail) bgTabQueues.delete(tabId); });
+  return run;
+}
+
+// Drops the tab's store, in memory and in storage. Call inside withTab.
+async function bgDropTabStore(tabId: number): Promise<void> {
+  preservedByTab.delete(tabId);
+  try {
+    await chrome.storage.session.remove(storageKey(tabId));
+  } catch {
+    // ignore — see persistTabStore
+  }
 }
 
 function trimStore(store: Map<number, PreservedRequest>): void {
@@ -88,7 +122,15 @@ async function persistTabStore(tabId: number, store: Map<number, PreservedReques
   }
 }
 
-async function handlePreserve(
+function handlePreserve(
+  tabId: number,
+  reqs: PreservedRequest[],
+  wsDeltas: Record<string, BgWsMessage[]>,
+): Promise<void> {
+  return withTab(tabId, () => bgApplyPreserve(tabId, reqs, wsDeltas));
+}
+
+async function bgApplyPreserve(
   tabId: number,
   reqs: PreservedRequest[],
   wsDeltas: Record<string, BgWsMessage[]>,
@@ -116,18 +158,12 @@ async function handlePreserve(
   await persistTabStore(tabId, store);
 }
 
-async function handleGetPreserved(tabId: number): Promise<PreservedRequest[]> {
-  const store = await getTabStore(tabId);
-  return Array.from(store.values());
+function handleGetPreserved(tabId: number): Promise<PreservedRequest[]> {
+  return withTab(tabId, async () => Array.from((await getTabStore(tabId)).values()));
 }
 
 async function handleClear(tabId: number): Promise<void> {
-  preservedByTab.delete(tabId);
-  try {
-    await chrome.storage.session.remove(storageKey(tabId));
-  } catch {
-    // ignore — see persistTabStore
-  }
+  await withTab(tabId, () => bgDropTabStore(tabId));
 }
 
 // ── Site-map background scan ─────────────────────────────────────────────────
@@ -194,17 +230,17 @@ async function smHandleScan(url: string): Promise<PreservedRequest[]> {
     await new Promise(r => setTimeout(r, SM_SCAN_SETTLE_MS));
     // Harvest *before* the tab is removed — onRemoved wipes its store. The
     // page's own document load is not a call the page makes.
-    const store = await getTabStore(tabId);
-    return Array.from(store.values()).filter(r => r.kind !== 'nav');
+    const rows = await handleGetPreserved(tabId);
+    return rows.filter(r => r.kind !== 'nav');
   } catch {
     return [];
   } finally {
     smPendingScanUrls.delete(norm);
     smScanInFlight = false;
     if (typeof tabId === 'number') {
-      preservedByTab.delete(tabId);
-      try { await chrome.storage.session.remove(storageKey(tabId)); } catch { /* see persistTabStore */ }
-      try { await chrome.tabs.remove(tabId); } catch { /* already closed */ }
+      const scanTab = tabId;
+      await withTab(scanTab, () => bgDropTabStore(scanTab));
+      try { await chrome.tabs.remove(scanTab); } catch { /* already closed */ }
     }
   }
 }
@@ -260,8 +296,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   for (const [rid, f] of bgNavFlights) if (f.tabId === tabId) bgNavFlights.delete(rid);
-  preservedByTab.delete(tabId);
-  chrome.storage.session.remove(storageKey(tabId)).catch(() => { /* see persistTabStore */ });
+  void withTab(tabId, () => bgDropTabStore(tabId));
 });
 
 // ── Navigation capture (chrome.webRequest) ───────────────────────────────────
@@ -349,12 +384,39 @@ async function bgNavSave(f: BgNavFlight): Promise<void> {
   // hasSaneTiming), on the clock that stamped it, not the reader's.
   f.rec.seenAt = Date.now();
   const rec = { ...f.rec };
-  const store = await getTabStore(f.tabId);
-  store.set(rec.id, rec);
-  trimStore(store);
-  await persistTabStore(f.tabId, store);
+  await withTab(f.tabId, async () => {
+    const store = await getTabStore(f.tabId);
+    store.set(rec.id, rec);
+    trimStore(store);
+    await persistTabStore(f.tabId, store);
+  });
   chrome.tabs.sendMessage(f.tabId, { action: 'ov-nav', value: rec }, { frameId: 0 })
     .catch(() => { /* no content script in the frame (yet, or ever) */ });
+}
+
+// The flight a webRequest event belongs to. Flights live in memory, so a worker
+// evicted mid-navigation (a slow document download sends no events for a while)
+// wakes for the next event with none; the rows it saved are still in the tab's
+// store, keyed by the requestId, so pick the navigation up from its latest hop.
+// Without this its row stays pending forever, and the page keeps it "measuring".
+async function bgNavFlightFor(d: { requestId: string; tabId: number }): Promise<BgNavFlight | undefined> {
+  const live = bgNavFlights.get(d.requestId);
+  if (live) return live;
+  const n = Number(d.requestId);
+  if (d.tabId < 0 || !Number.isSafeInteger(n) || n < 0) return undefined;
+  const base = BG_NAV_ID_BASE + n * BG_NAV_MAX_HOPS;
+  const latest = await withTab(d.tabId, async () => {
+    const store = await getTabStore(d.tabId);
+    for (let hop = BG_NAV_MAX_HOPS - 1; hop >= 0; hop--) {
+      const r = store.get(base + hop);
+      if (r) return r;
+    }
+    return undefined;
+  });
+  if (latest?.status !== 'pending') return undefined;
+  const f: BgNavFlight = { tabId: d.tabId, base, hop: latest.id - base, rec: { ...latest } };
+  bgNavFlights.set(d.requestId, f);
+  return f;
 }
 
 function bgNavFinish(f: BgNavFlight, ts: number, patch: Partial<PreservedRequest>): void {
@@ -366,7 +428,7 @@ async function bgNavOnBeforeRequest(d: chrome.webRequest.WebRequestBodyDetails):
   // A prerendered page may never be shown; it would leave a phantom row.
   if ((d as { documentLifecycle?: string }).documentLifecycle === 'prerender') return;
   const reqBody = bgNavBody(d.requestBody);
-  const f = bgNavFlights.get(d.requestId);
+  const f = await bgNavFlightFor(d);
   if (f) {
     // The redirect hop was already opened in onBeforeRedirect; fill in what
     // the browser actually sent.
@@ -388,7 +450,7 @@ async function bgNavOnBeforeRequest(d: chrome.webRequest.WebRequestBodyDetails):
 }
 
 async function bgNavOnSendHeaders(d: chrome.webRequest.WebRequestHeadersDetails): Promise<void> {
-  const f = bgNavFlights.get(d.requestId);
+  const f = await bgNavFlightFor(d);
   if (!f) return;
   f.rec.reqHeaders = bgHeaderPairs(d.requestHeaders);
   await bgNavSave(f);
@@ -404,7 +466,7 @@ function bgRedirectMethod(status: number, method: string): string {
 }
 
 async function bgNavOnBeforeRedirect(d: chrome.webRequest.WebRedirectionResponseDetails): Promise<void> {
-  const f = bgNavFlights.get(d.requestId);
+  const f = await bgNavFlightFor(d);
   if (!f) return;
   bgNavFinish(f, d.timeStamp, {
     status: d.statusCode,
@@ -421,7 +483,7 @@ async function bgNavOnBeforeRedirect(d: chrome.webRequest.WebRedirectionResponse
 }
 
 async function bgNavOnCompleted(d: chrome.webRequest.WebResponseCacheDetails): Promise<void> {
-  const f = bgNavFlights.get(d.requestId);
+  const f = await bgNavFlightFor(d);
   if (!f) return;
   bgNavFlights.delete(d.requestId);
   bgNavFinish(f, d.timeStamp, { status: d.statusCode, resHeaders: bgHeaderPairs(d.responseHeaders) });
@@ -429,7 +491,7 @@ async function bgNavOnCompleted(d: chrome.webRequest.WebResponseCacheDetails): P
 }
 
 async function bgNavOnError(d: chrome.webRequest.WebResponseErrorDetails): Promise<void> {
-  const f = bgNavFlights.get(d.requestId);
+  const f = await bgNavFlightFor(d);
   if (!f) return;
   bgNavFlights.delete(d.requestId);
   bgNavFinish(f, d.timeStamp, { status: 'error', note: d.error });

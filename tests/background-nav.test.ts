@@ -21,9 +21,11 @@ let runtimeListener: ((msg: unknown, sender: unknown, respond: (r: unknown) => v
 
 const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(r => setTimeout(r, 0)) }
 
-function loadWorker(allowed: string[] = ['app.test']): void {
+// keepSession: a restarted worker (evicted, then woken by an event) starts with
+// empty memory but finds storage.session as the previous instance left it.
+function loadWorker(allowed: string[] = ['app.test'], keepSession = false): void {
   listeners = {}
-  session = {}
+  if (!keepSession) session = {}
   pushed = []
   local = { ovAllowedHosts: allowed }
   const event = (name: string) => ({ addListener: vi.fn((fn: Listener) => { listeners[name] = fn }) })
@@ -169,5 +171,87 @@ describe('background — site-map scan harvest', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe('background — preserve store under concurrent messages', () => {
+  const send = (action: string, extra: Record<string, unknown> = {}) =>
+    new Promise(resolve => runtimeListener!({ action, ...extra }, { tab: { id: TAB } }, resolve))
+  const row = (id: number, url: string) => ({ id, url, method: 'GET', kind: 'fetch', status: 200, ts: 1 })
+
+  it('does not overwrite a newer save with older stored copies while the store loads cold (#24)', async () => {
+    session[`ovTab_${TAB}`] = [row(1, 'https://app.test/a-v1'), row(2, 'https://app.test/b')]
+    loadWorker(['app.test'], true)   // restarted worker: memory empty, storage kept
+    // A real storage read takes a while: snapshot at the call, answer later.
+    const session$ = (globalThis as unknown as { chrome: { storage: { session: { get: unknown } } } }).chrome.storage.session
+    session$.get = vi.fn((k: string) => {
+      const snap = k in session ? { [k]: structuredClone(session[k]) } : {}
+      return new Promise(resolve => setTimeout(() => resolve(snap), 5))
+    })
+    const first = send('ov-preserve', { reqs: [row(3, 'https://app.test/c')], wsDeltas: {} })
+    const second = send('ov-preserve', { reqs: [row(1, 'https://app.test/a-v2')], wsDeltas: {} })
+    await Promise.all([first, second])
+    const byId = new Map(stored().map(r => [r.id, r.url]))
+    expect(byId.get(1)).toBe('https://app.test/a-v2')
+    expect(byId.get(2)).toBe('https://app.test/b')
+    expect(byId.get(3)).toBe('https://app.test/c')
+  })
+
+  it('does not let a save already in progress undo a clear (#32)', async () => {
+    session[`ovTab_${TAB}`] = [row(1, 'https://app.test/old')]
+    loadWorker(['app.test'], true)
+    const save = send('ov-preserve', { reqs: [row(2, 'https://app.test/before-clear')], wsDeltas: {} })
+    const clear = send('ov-clear-preserved')
+    await Promise.all([save, clear])
+    await settle()
+    expect(stored()).toEqual([])
+    const reply = await send('ov-get-preserved') as { reqs: Row[] }
+    expect(reply.reqs).toEqual([])
+  })
+
+  it('keeps saving normally after a clear', async () => {
+    await send('ov-preserve', { reqs: [row(1, 'https://app.test/x')], wsDeltas: {} })
+    await send('ov-clear-preserved')
+    await send('ov-preserve', { reqs: [row(2, 'https://app.test/y')], wsDeltas: {} })
+    await settle()
+    expect(stored().map(r => r.id)).toEqual([2])
+  })
+})
+
+describe('background — navigation across a worker restart (#43)', () => {
+  it('finishes a navigation whose worker was evicted before it completed', async () => {
+    fire('before', { requestId: '42', url: 'https://app.test/slow', method: 'GET', timeStamp: 1000 })
+    await settle()
+    expect(stored()[0]).toMatchObject({ status: 'pending' })
+    loadWorker(['app.test'], true)   // evicted mid-download, woken by onCompleted
+    fire('completed', { requestId: '42', url: 'https://app.test/slow', statusCode: 200, timeStamp: 46_000, responseHeaders: [] })
+    await settle()
+    expect(stored()).toHaveLength(1)
+    expect(stored()[0]).toMatchObject({ id: BASE + 42 * 32, status: 200, ms: 45_000 })
+    // The page is told, so its row stops "measuring".
+    expect(pushed.at(-1)).toMatchObject({ id: BASE + 42 * 32, status: 200 })
+  })
+
+  it('carries on a redirect chain from its latest hop after a restart', async () => {
+    fire('before', { requestId: '43', url: 'https://app.test/login', method: 'POST', timeStamp: 0, requestBody: { formData: { u: ['a'] } } })
+    fire('redirect', { requestId: '43', statusCode: 303, timeStamp: 50, redirectUrl: 'https://app.test/home' })
+    await settle()
+    loadWorker(['app.test'], true)
+    fire('before', { requestId: '43', url: 'https://app.test/home', method: 'GET', timeStamp: 51 })
+    fire('completed', { requestId: '43', url: 'https://app.test/home', statusCode: 200, timeStamp: 90 })
+    await settle()
+    const rows = stored().sort((a, b) => a.id - b.id)
+    expect(rows).toHaveLength(2)
+    expect(rows[0]).toMatchObject({ id: BASE + 43 * 32, status: 303, method: 'POST' })
+    expect(rows[1]).toMatchObject({ id: BASE + 43 * 32 + 1, status: 200, method: 'GET', url: 'https://app.test/home' })
+  })
+
+  it('records an error for a navigation that failed after a restart', async () => {
+    fire('before', { requestId: '44', url: 'https://app.test/down', method: 'GET', timeStamp: 0 })
+    await settle()
+    loadWorker(['app.test'], true)
+    fire('error', { requestId: '44', url: 'https://app.test/down', timeStamp: 30, error: 'net::ERR_ABORTED' })
+    await settle()
+    expect(stored()[0]).toMatchObject({ status: 'error', note: 'net::ERR_ABORTED' })
   })
 })
