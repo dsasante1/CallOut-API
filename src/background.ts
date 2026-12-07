@@ -27,6 +27,16 @@ interface PreservedRequest {
   ms?: number;
   pageUrl?: string;
   note?: string;
+  // Content-script document token (content.ts OV_LOAD_TOKEN); lets a restored
+  // row tell whether it came from the page now showing. Opaque to the worker.
+  loadToken?: string;
+  // WebSocket/SSE connect time, kept after ms becomes the connection lifetime.
+  connectMs?: number;
+  // Wall clock at the row's last capture update (content script, or the worker
+  // for its own nav rows).
+  seenAt?: number;
+  // Content-script estimate of its document's start, read at seenAt.
+  seenDocStart?: number;
 }
 
 const BG_MAX_REQUESTS_PER_TAB = 1000;
@@ -335,6 +345,9 @@ function bgNavRecord(f: BgNavFlight, url: string, method: string, ts: number, re
 // Store first, then tell the page: a page that loads in between restores the row
 // from the store, and a live update is never older than what it restored.
 async function bgNavSave(f: BgNavFlight): Promise<void> {
+  // Bounds how late the row may claim to end once restored (content.ts
+  // hasSaneTiming), on the clock that stamped it, not the reader's.
+  f.rec.seenAt = Date.now();
   const rec = { ...f.rec };
   const store = await getTabStore(f.tabId);
   store.set(rec.id, rec);
