@@ -519,12 +519,20 @@ async function bgNavOnError(d: chrome.webRequest.WebResponseErrorDetails): Promi
   await bgNavSave(f);
 }
 
-// Listeners are async (the allowlist read), so run every event through one
+// Listeners are async (the allowlist read), so run each tab's events through a
 // queue: onSendHeaders must not overtake the onBeforeRequest that opened the row.
-let bgNavQueue: Promise<void> = Promise.resolve();
+// Per tab, because handlers wait on the tab's store queue (withTab): one shared
+// queue would let a slow save in one tab hold up navigation capture in all.
+const bgNavQueues = new Map<number, Promise<void>>();
 
-function bgNavEnqueue<T>(handler: (d: T) => Promise<void>): (d: T) => void {
-  return d => { bgNavQueue = bgNavQueue.then(() => handler(d)).catch(() => { /* keep the queue alive */ }); };
+function bgNavEnqueue<T extends { tabId: number }>(handler: (d: T) => Promise<void>): (d: T) => void {
+  return d => {
+    const tail = (bgNavQueues.get(d.tabId) ?? Promise.resolve())
+      .then(() => handler(d))
+      .catch(() => { /* keep the queue alive */ });
+    bgNavQueues.set(d.tabId, tail);
+    void tail.then(() => { if (bgNavQueues.get(d.tabId) === tail) bgNavQueues.delete(d.tabId); });
+  };
 }
 
 if (chrome.webRequest) {

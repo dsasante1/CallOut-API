@@ -130,6 +130,19 @@ describe('background — navigation recovery stays cheap and per tab', () => {
     await settle()
     expect((session[`ovTab_${TAB_B}`] as Row[] | undefined)?.map(r => r.id)).toEqual([BASE + 71 * 32])
   })
+
+  it('keeps recording navigations in one tab while another tab\'s store write is stalled, even on an allowed host', async () => {
+    await send('ov-preserve', { reqs: [{ id: 1, url: 'https://app.test/x', method: 'GET', kind: 'fetch', status: 200, ts: 1 }], wsDeltas: {} })
+    sessionSetHang = true
+    void send('ov-preserve', { reqs: [{ id: 2, url: 'https://app.test/y', method: 'GET', kind: 'fetch', status: 200, ts: 1 }], wsDeltas: {} })
+    await settle()
+    sessionSetHang = false
+    // Tab A's own navigation waits on its stalled store; tab B's must not.
+    fire('before', { requestId: '72', url: 'https://app.test/next', method: 'GET', timeStamp: 0 })
+    fire('before', { requestId: '73', url: 'https://app.test/b', method: 'GET', timeStamp: 0 }, TAB_B)
+    await settle()
+    expect((session[`ovTab_${TAB_B}`] as Row[] | undefined)?.map(r => r.id)).toEqual([BASE + 73 * 32])
+  })
 })
 
 describe('background — saves cannot plant navigation rows', () => {

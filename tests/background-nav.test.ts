@@ -246,6 +246,16 @@ describe('background — navigation across a worker restart (#43)', () => {
     expect(rows[1]).toMatchObject({ id: BASE + 43 * 32 + 1, status: 200, method: 'GET', url: 'https://app.test/home' })
   })
 
+  it('does not reopen a finished hop when events arrive past the redirect cap', async () => {
+    fire('before', { requestId: '50', url: 'https://app.test/r0', method: 'GET', timeStamp: 0 })
+    for (let i = 0; i < 32; i++) fire('redirect', { requestId: '50', statusCode: 302, timeStamp: i + 1, redirectUrl: `https://app.test/r${i + 1}` })
+    await settle()
+    // The flight was dropped at the cap; recovery finds the last hop finished.
+    fire('completed', { requestId: '50', url: 'https://app.test/r32', statusCode: 200, timeStamp: 100 })
+    await settle()
+    expect(stored().find(r => r.id === BASE + 50 * 32 + 31)?.status).toBe(302)
+  })
+
   it('records an error for a navigation that failed after a restart', async () => {
     fire('before', { requestId: '44', url: 'https://app.test/down', method: 'GET', timeStamp: 0 })
     await settle()
