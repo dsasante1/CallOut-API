@@ -469,7 +469,7 @@ function applyWsFrame(msg: OverlayMessage): void {
   if (!conn || !isStream(conn)) return;
   if (!Array.isArray(conn.messages)) conn.messages = [];
   if (isWellFormedFrame(msg)) {
-    const wsmsg: WsMessage = { dir: msg.dir, body: msg.body, ts: msg.ts };
+    const wsmsg: WsMessage = { dir: msg.dir, body: msg.body.slice(0, MAX_FRAME_BODY_CHARS), ts: msg.ts };
     conn.messages.push(wsmsg);
     // Send as a delta so the SW appends instead of re-serializing the
     // entire (growing) messages array on every chatty-WS tick.
@@ -484,6 +484,20 @@ function applyWsFrame(msg: OverlayMessage): void {
 const ROW_KINDS: ReadonlySet<string> = new Set(['fetch', 'xhr', 'ws', 'sse', 'beacon', 'nav']);
 const TEXT_STATUSES: ReadonlySet<unknown> = new Set(['pending', 'error', 'closed', 'sent']);
 
+// Size caps for page-supplied fields. Real traffic sits far below them; the
+// hook already caps bodies at the same 25M and frames at 10K (MAX_BODY_BYTES,
+// MAX_WS_BODY_BYTES in injected.ts), but a forged message skips the hook.
+// Unbounded, one huge header list stalls the headers pane. They bound a row,
+// not the tab: many large rows can still exceed storage.session's ~10MB quota
+// (the preserved copy also trims bodies — trimForPreserve).
+const MAX_FIELD_CHARS = 65_536;
+const MAX_HEADER_PAIRS = 500;
+const MAX_HEADER_NAME_CHARS = 1_024;
+const MAX_HEADER_VALUE_CHARS = 16_384;
+const MAX_HEADER_LIST_CHARS = 256_000;
+const MAX_BODY_CHARS = 25_000_000;
+const MAX_FRAME_BODY_CHARS = 10_000;
+
 // Structured clone keeps strings, numbers, BigInt, Date, plain objects — and an
 // object whose toString is not callable, which makes String() throw. Only
 // primitives are turned into text; anything else becomes ''.
@@ -495,7 +509,18 @@ function toText(v: unknown): string {
 
 function headerPairsOrNull(v: unknown): HeaderPair[] | null {
   if (!Array.isArray(v)) return null;
-  return v.filter(Array.isArray).map(([name, value]) => [toText(name), toText(value)] as HeaderPair);
+  const pairs: HeaderPair[] = [];
+  let total = 0;
+  for (const p of v) {
+    if (pairs.length >= MAX_HEADER_PAIRS) break;
+    if (Array.isArray(p)) {
+      const pair: HeaderPair = [toText(p[0]).slice(0, MAX_HEADER_NAME_CHARS), toText(p[1]).slice(0, MAX_HEADER_VALUE_CHARS)];
+      total += pair[0].length + pair[1].length;
+      if (total > MAX_HEADER_LIST_CHARS) break;   // whole list, not just each pair
+      pairs.push(pair);
+    }
+  }
+  return pairs;
 }
 
 const num = (v: unknown): v is number => typeof v === 'number';
@@ -510,8 +535,10 @@ function normalizeRowMessage(raw: OverlayMessage, restored = false): OverlayMess
   const src = raw as Record<string, unknown>;
   const has = (k: string): boolean => Object.prototype.hasOwnProperty.call(src, k);
   const out: Record<string, unknown> = { id: src.id };
-  for (const k of ['url', 'method', 'pageUrl']) if (has(k)) out[k] = toText(src[k]);
-  for (const k of ['reqBody', 'resBody']) if (has(k)) out[k] = typeof src[k] === 'string' ? src[k] : null;
+  for (const k of ['url', 'method', 'pageUrl']) if (has(k)) out[k] = toText(src[k]).slice(0, MAX_FIELD_CHARS);
+  for (const k of ['reqBody', 'resBody']) {
+    if (has(k)) out[k] = typeof src[k] === 'string' ? (src[k] as string).slice(0, MAX_BODY_CHARS) : null;
+  }
   for (const k of ['reqHeaders', 'resHeaders']) if (has(k)) out[k] = headerPairsOrNull(src[k]);
   if (has('kind')) out.kind = ROW_KINDS.has(src.kind as string) ? src.kind : 'fetch';
   if (has('status')) {
@@ -525,13 +552,13 @@ function normalizeRowMessage(raw: OverlayMessage, restored = false): OverlayMess
   if (has('element')) {
     const el = src.element as { selector?: unknown; label?: unknown } | null;
     out.element = el && typeof el === 'object' && typeof el.selector === 'string'
-      ? { selector: el.selector, label: typeof el.label === 'string' ? el.label : '' }
+      ? { selector: el.selector.slice(0, MAX_FIELD_CHARS), label: typeof el.label === 'string' ? el.label.slice(0, MAX_FIELD_CHARS) : '' }
       : null;
   }
   const worker = isBgOwnedId(src.id as number);
   // Only the worker issues nav rows and writes their explanatory note.
   if (worker) {
-    if (has('note')) out.note = toText(src.note);
+    if (has('note')) out.note = toText(src.note).slice(0, MAX_FIELD_CHARS);
     if (src._liveNav === true) out._liveNav = true;
   } else if (out.kind === 'nav') {
     // A live update keeps the row's real kind; a restored or new row is a fetch.
@@ -540,7 +567,7 @@ function normalizeRowMessage(raw: OverlayMessage, restored = false): OverlayMess
   if (restored) {
     if (typeof src.loadToken === 'string') out.loadToken = src.loadToken;
     for (const k of ['connectMs', 'seenAt', 'seenDocStart']) if (num(src[k])) out[k] = src[k];
-    if (Array.isArray(src.messages)) out.messages = src.messages;
+    if (Array.isArray(src.messages)) out.messages = src.messages.slice(-MAX_WS_MESSAGES_PER_CONN);
   }
   return out as unknown as OverlayMessage;
 }
@@ -2496,10 +2523,18 @@ function framesPaneHtml(req: ApiRequest): string {
     ? '<div class="ov-body-none">No messages yet</div>'
     : msgs.slice(-100).map(m => `<div class="ov-ws-msg ov-ws-${m.dir === 'sent' ? 'sent' : 'recv'}">
             <span class="ov-ws-dir" title="${m.dir === 'sent' ? 'sent' : 'received'}">${m.dir === 'sent' ? '↑' : '↓'}</span>
-            <span class="ov-ws-t">+${escHtml(String(m.ts))}ms</span>
+            <span class="ov-ws-t">${escHtml(frameOffset(req, m))}</span>
             <pre class="ov-ws-body">${escHtml(m.body.slice(0, 500))}</pre>
           </div>`).join('');
   return `<div class="ov-panel"><div class="ov-ws-thread">${body}</div></div>`;
+}
+
+// A frame's time since its connection opened: the hook stamps frames and the
+// connection with the same page clock (Date.now()), so the difference is the
+// offset. '—' when the clocks disagree (negative, or not finite).
+function frameOffset(req: ApiRequest, m: WsMessage): string {
+  const d = formatDuration(m.ts - req.ts);
+  return d === '—' ? d : `+${d}`;
 }
 
 // '—' when the request never completed, ms under a second, otherwise seconds.
@@ -2994,7 +3029,7 @@ function detailTabText(req: ApiRequest, tab: DetailTab): string {
       return `Duration: ${formatDuration(req.ms)}${connectLine}\nStarted:  ${started}\nKind:     ${req.kind ?? 'fetch'}${relLine.replace('Relative:  ', `Relative:  ${relWhat}`)}`;
     }
     case 'frames':
-      return framesOf(req).slice(-100).map(m => `[${m.dir} +${m.ts}ms] ${m.body}`).join('\n');
+      return framesOf(req).slice(-100).map(m => `[${m.dir} ${frameOffset(req, m)}] ${m.body}`).join('\n');
     default: return '';
   }
 }

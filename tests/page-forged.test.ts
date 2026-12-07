@@ -117,6 +117,43 @@ describe('rows restored from an older store are checked too', () => {
   })
 })
 
+describe('page-supplied fields are size-capped at intake', () => {
+  it('caps a forged header list, header values and the url', () => {
+    const many = Array.from({ length: 10_000 }, (_, i) => [`h${i}`, 'v'])
+    many[0] = ['x-big', 'v'.repeat(100_000)]
+    post(req({ id: 1, url: 'https://a.test/' + 'p'.repeat(200_000), reqHeaders: many }))
+    const row = ov.requests.get(1)
+    expect(row.reqHeaders).toHaveLength(500)
+    expect(row.reqHeaders[0][1].length).toBe(16_384)
+    expect(row.url.length).toBe(65_536)
+  })
+
+  it('leaves ordinary headers and urls untouched', () => {
+    post(req({ id: 1, url: 'https://a.test/x?q=1', reqHeaders: [['Accept', 'application/json']] }))
+    expect(ov.requests.get(1)).toMatchObject({ url: 'https://a.test/x?q=1', reqHeaders: [['Accept', 'application/json']] })
+  })
+})
+
+describe('frame times', () => {
+  it('shows each frame\'s time since its connection opened, in the pane and the copied text', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    const t0 = 1_700_000_000_000
+    post(req({ id: 1, kind: 'ws', method: 'WS', status: 101, ts: t0 }))
+    post({ __wsMsg: true, wsId: 1, dir: 'recv', body: 'hello', ts: t0 + 1240 })
+    post({ __wsMsg: true, wsId: 1, dir: 'sent', body: 'early?', ts: t0 - 5 })
+    const html = ov.detailPanelHtml(ov.requests.get(1))
+    expect(html).toContain('+1.24s')
+    expect(html).not.toContain('1700000001240')
+    expect(html).toContain('>—<')   // a frame stamped before the connection
+    ov.renderList()
+    document.querySelector<HTMLElement>('#ov-list .ov-row[data-id="1"]')!.click()
+    ov.renderList()
+    document.querySelector<HTMLElement>('#ov-dock .ov-copy-tab-btn')!.click()
+    expect(writeText.mock.calls[0][0]).toContain('[recv +1.24s] hello')
+  })
+})
+
 describe('HAR export survives forged rows (#17)', () => {
   let blobs: Blob[]
   beforeEach(() => {
