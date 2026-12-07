@@ -54,25 +54,28 @@ const preservedByTab = new Map<number, Promise<Map<number, PreservedRequest>>>()
 function getTabStore(tabId: number): Promise<Map<number, PreservedRequest>> {
   let store = preservedByTab.get(tabId);
   if (!store) {
-    store = bgLoadTabStore(tabId);
-    preservedByTab.set(tabId, store);
+    const loading = bgLoadTabStore(tabId);
+    preservedByTab.set(tabId, loading);
+    // A failed read is not remembered: the next operation tries again.
+    loading.catch(() => { if (preservedByTab.get(tabId) === loading) preservedByTab.delete(tabId); });
+    store = loading;
   }
   return store;
 }
 
+// Rejects when storage.session can't be read. Treating that as an empty log
+// would be worse: the next save would write the empty store back over the
+// tab's whole saved log. The caller's operation fails instead (one batch of
+// rows, not the log), and the next one retries the read.
 async function bgLoadTabStore(tabId: number): Promise<Map<number, PreservedRequest>> {
   const store = new Map<number, PreservedRequest>();
-  try {
-    const key = storageKey(tabId);
-    const result = await chrome.storage.session.get(key);
-    const list = result[key] as PreservedRequest[] | undefined;
-    if (Array.isArray(list)) {
-      for (const r of list) {
-        if (typeof r?.id === 'number') store.set(r.id, r);
-      }
+  const key = storageKey(tabId);
+  const result = await chrome.storage.session.get(key);
+  const list = result?.[key] as PreservedRequest[] | undefined;
+  if (Array.isArray(list)) {
+    for (const r of list) {
+      if (typeof r?.id === 'number') store.set(r.id, r);
     }
-  } catch {
-    // storage.session unavailable — fall back to in-memory only for this SW lifetime.
   }
   return store;
 }
@@ -166,8 +169,18 @@ function handleGetPreserved(tabId: number): Promise<PreservedRequest[]> {
   return withTab(tabId, async () => Array.from((await getTabStore(tabId)).values()));
 }
 
+// Bumped by each Clear. A navigation started before it belongs to the cleared
+// log: its later events must not save or push its row back (Clear means an
+// empty log, even while a page is still loading).
+const bgClearGen = new Map<number, number>();
+const bgTabGen = (tabId: number): number => bgClearGen.get(tabId) ?? 0;
+
 async function handleClear(tabId: number): Promise<void> {
-  await withTab(tabId, () => bgDropTabStore(tabId));
+  await withTab(tabId, async () => {
+    bgClearGen.set(tabId, bgTabGen(tabId) + 1);
+    for (const [rid, f] of bgNavFlights) if (f.tabId === tabId) bgNavFlights.delete(rid);
+    await bgDropTabStore(tabId);
+  });
 }
 
 // ── Site-map background scan ─────────────────────────────────────────────────
@@ -330,7 +343,8 @@ const BG_NAV_MAX_HOPS = 32;
 const BG_NAV_MAX_BODY = 256_000;
 const BG_NAV_NOTE = "The browser loaded this document itself; extensions can't read a page's HTML response.";
 
-interface BgNavFlight { tabId: number; base: number; hop: number; rec: PreservedRequest; }
+// gen: the tab's Clear count when the flight started (bgClearGen).
+interface BgNavFlight { tabId: number; base: number; hop: number; rec: PreservedRequest; gen: number; }
 
 // Keyed by webRequest's requestId, which stays the same across redirects.
 const bgNavFlights = new Map<string, BgNavFlight>();
@@ -395,14 +409,21 @@ async function bgNavSave(f: BgNavFlight): Promise<void> {
   // hasSaneTiming), on the clock that stamped it, not the reader's.
   f.rec.seenAt = Date.now();
   const rec = { ...f.rec };
-  if (bgClosedTabs.has(f.tabId)) return;
-  await withTab(f.tabId, async () => {
-    if (bgClosedTabs.has(f.tabId)) return;
-    const store = await getTabStore(f.tabId);
-    store.set(rec.id, rec);
-    trimStore(store);
-    await persistTabStore(f.tabId, store);
+  const stale = (): boolean => bgClosedTabs.has(f.tabId) || f.gen !== bgTabGen(f.tabId);
+  if (stale()) return;
+  const keep = await withTab(f.tabId, async () => {
+    if (stale()) return false;
+    try {
+      const store = await getTabStore(f.tabId);
+      store.set(rec.id, rec);
+      trimStore(store);
+      await persistTabStore(f.tabId, store);
+    } catch {
+      // Storage unreadable: the page still gets the live row below.
+    }
+    return true;
   });
+  if (!keep) return;
   chrome.tabs.sendMessage(f.tabId, { action: 'ov-nav', value: rec }, { frameId: 0 })
     .catch(() => { /* no content script in the frame (yet, or ever) */ });
 }
@@ -427,7 +448,8 @@ async function bgNavFlightFor(
   if (!bgHostAllowed(hosts, d.url) && !bgHostAllowed(hosts, d.initiator)) return undefined;
   const base = BG_NAV_ID_BASE + n * BG_NAV_MAX_HOPS;
   const latest = await withTab(d.tabId, async () => {
-    const store = await getTabStore(d.tabId);
+    // Unreadable storage: nothing to resume (and this event still gets handled).
+    const store = await getTabStore(d.tabId).catch(() => new Map<number, PreservedRequest>());
     for (let hop = BG_NAV_MAX_HOPS - 1; hop >= 0; hop--) {
       const r = store.get(base + hop);
       if (r) return r;
@@ -435,7 +457,7 @@ async function bgNavFlightFor(
     return undefined;
   });
   if (latest?.status !== 'pending' || latest.kind !== 'nav') return undefined;
-  const f: BgNavFlight = { tabId: d.tabId, base, hop: latest.id - base, rec: { ...latest } };
+  const f: BgNavFlight = { tabId: d.tabId, base, hop: latest.id - base, rec: { ...latest }, gen: bgTabGen(d.tabId) };
   bgNavFlights.set(d.requestId, f);
   return f;
 }
@@ -464,7 +486,10 @@ async function bgNavOnBeforeRequest(d: chrome.webRequest.WebRequestBodyDetails):
   if (!bgHostAllowed(hosts, d.url) && !bgHostAllowed(hosts, d.initiator)) return;
   const n = Number(d.requestId);
   const seq = Number.isSafeInteger(n) && n >= 0 ? n : 1e9 + ++bgNavFallbackSeq;
-  const flight: BgNavFlight = { tabId: d.tabId, base: BG_NAV_ID_BASE + seq * BG_NAV_MAX_HOPS, hop: 0, rec: null as unknown as PreservedRequest };
+  const flight: BgNavFlight = {
+    tabId: d.tabId, base: BG_NAV_ID_BASE + seq * BG_NAV_MAX_HOPS, hop: 0,
+    rec: null as unknown as PreservedRequest, gen: bgTabGen(d.tabId),
+  };
   flight.rec = bgNavRecord(flight, d.url, d.method, d.timeStamp, reqBody);
   bgNavFlights.set(d.requestId, flight);
   await bgNavSave(flight);

@@ -265,3 +265,53 @@ describe('background — navigation across a worker restart (#43)', () => {
     expect(stored()[0]).toMatchObject({ status: 'error', note: 'net::ERR_ABORTED' })
   })
 })
+
+describe('background — Clear and storage failures', () => {
+  const send = (action: string, extra: Record<string, unknown> = {}) =>
+    new Promise(resolve => runtimeListener!({ action, ...extra }, { tab: { id: TAB } }, resolve))
+  const row = (id: number, url: string) => ({ id, url, method: 'GET', kind: 'fetch', status: 200, ts: 1 })
+  const sessionApi = () => (globalThis as unknown as { chrome: { storage: { session: { get: unknown } } } }).chrome.storage.session
+
+  it('does not bring back a still-loading navigation\'s row after a Clear', async () => {
+    fire('before', { requestId: '60', url: 'https://app.test/slow', method: 'GET', timeStamp: 0 })
+    await settle()
+    expect(stored()).toHaveLength(1)
+    await send('ov-clear-preserved')
+    const pushedBefore = pushed.length
+    fire('headers', { requestId: '60', url: 'https://app.test/slow', requestHeaders: [] })
+    fire('completed', { requestId: '60', url: 'https://app.test/slow', statusCode: 200, timeStamp: 900 })
+    await settle()
+    expect(stored()).toEqual([])
+    expect(pushed.length).toBe(pushedBefore)
+  })
+
+  it('still records navigations that start after a Clear', async () => {
+    await send('ov-clear-preserved')
+    fire('before', { requestId: '61', url: 'https://app.test/next', method: 'GET', timeStamp: 0 })
+    fire('completed', { requestId: '61', url: 'https://app.test/next', statusCode: 200, timeStamp: 10 })
+    await settle()
+    expect(stored()).toMatchObject([{ id: BASE + 61 * 32, status: 200 }])
+  })
+
+  it('does not overwrite the saved log when reading it fails once', async () => {
+    session[`ovTab_${TAB}`] = [row(1, 'https://app.test/a'), row(2, 'https://app.test/b')]
+    loadWorker(['app.test'], true)
+    const api = sessionApi()
+    const realGet = api.get as (k: string) => Promise<unknown>
+    let fail = true
+    api.get = vi.fn((k: string) => (fail ? Promise.reject(new Error('storage unavailable')) : realGet(k)))
+    const first = await send('ov-preserve', { reqs: [row(3, 'https://app.test/c')], wsDeltas: {} }) as { ok: boolean }
+    expect(first.ok).toBe(false)
+    expect(stored().map(r => r.id)).toEqual([1, 2])   // untouched
+    fail = false
+    await send('ov-preserve', { reqs: [row(4, 'https://app.test/d')], wsDeltas: {} })
+    expect(stored().map(r => r.id).sort()).toEqual([1, 2, 4])
+  })
+
+  it('still pushes a navigation row to the page when the saved log cannot be read', async () => {
+    sessionApi().get = vi.fn(() => Promise.reject(new Error('storage unavailable')))
+    fire('before', { requestId: '62', url: 'https://app.test/x', method: 'GET', timeStamp: 0 })
+    await settle()
+    expect(pushed.at(-1)).toMatchObject({ id: BASE + 62 * 32, status: 'pending' })
+  })
+})
