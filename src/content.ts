@@ -350,7 +350,8 @@ function hydrateFromPreserved(onDone: () => void): void {
           // never older than the stored copy.
           if (isBgOwnedId(r.id) && requests.has(r.id)) continue;
           const localId = isBgOwnedId(r.id) ? r.id : nextPreservedLocalId--;
-          const copy: ApiRequest = { ...r, id: localId };
+          // The store may hold rows an older build accepted unchecked.
+          const copy = { ...normalizeRowMessage(r as OverlayMessage, true), id: localId } as ApiRequest;
           refreshSearchCache(copy, copy as OverlayMessage);
           if (pinnedKeys.has(pinKey(copy))) pinnedIds.add(localId);
           requests.set(localId, copy);
@@ -414,10 +415,13 @@ function trimRequests(): void {
   }
 }
 
+// Fields are page-forgeable; a non-string one must not throw out of the
+// message handler (it would drop the message and stall the replay).
 function refreshSearchCache(req: ApiRequest, msg: OverlayMessage): void {
-  if (msg.url !== undefined) req._lcUrl = (req.url || '').toLowerCase();
-  if (msg.reqBody !== undefined) req._lcReqBody = req.reqBody ? req.reqBody.toLowerCase() : '';
-  if (msg.resBody !== undefined) req._lcResBody = req.resBody ? req.resBody.toLowerCase() : '';
+  const lc = (v: unknown): string => (typeof v === 'string' ? v.toLowerCase() : '');
+  if (msg.url !== undefined) req._lcUrl = lc(req.url);
+  if (msg.reqBody !== undefined) req._lcReqBody = lc(req.reqBody);
+  if (msg.resBody !== undefined) req._lcResBody = lc(req.resBody);
 }
 
 // ── Message handling ──────────────────────────────────────────────────────────
@@ -449,18 +453,22 @@ function bufferPreActivation(msg: OverlayMessage): void {
 function drainPreActivationBuffer(): void {
   if (!preActivationBuffer.length) return;
   const pending = preActivationBuffer.splice(0, preActivationBuffer.length);
-  for (const m of pending) handleOverlayMessage(m);
+  // One bad message must not lose the captures queued behind it.
+  for (const m of pending) {
+    try { handleOverlayMessage(m); } catch { /* drop just this one */ }
+  }
   scheduleRenderUnlessPaused();
 }
 
 // Append one frame to its parent connection. Frames whose connection is gone
 // (evicted, or never captured) are dropped.
 function applyWsFrame(msg: OverlayMessage): void {
-  if (!isSafeId(msg.wsId)) return;
+  if (!isSafeId(msg.wsId) || isBgOwnedId(msg.wsId)) return;
   const conn = requests.get(msg.wsId);
-  if (!conn) return;
-  conn.messages ??= [];
-  if (msg.dir && msg.body != null && msg.ts != null) {
+  // Frames belong to a WebSocket/SSE row; the worker never sends any.
+  if (!conn || !isStream(conn)) return;
+  if (!Array.isArray(conn.messages)) conn.messages = [];
+  if (isWellFormedFrame(msg)) {
     const wsmsg: WsMessage = { dir: msg.dir, body: msg.body, ts: msg.ts };
     conn.messages.push(wsmsg);
     // Send as a delta so the SW appends instead of re-serializing the
@@ -473,6 +481,81 @@ function applyWsFrame(msg: OverlayMessage): void {
   if (expandedIds.has(conn.id)) scheduleRenderUnlessPaused();
 }
 
+const ROW_KINDS: ReadonlySet<string> = new Set(['fetch', 'xhr', 'ws', 'sse', 'beacon', 'nav']);
+const TEXT_STATUSES: ReadonlySet<unknown> = new Set(['pending', 'error', 'closed', 'sent']);
+
+// Structured clone keeps strings, numbers, BigInt, Date, plain objects — and an
+// object whose toString is not callable, which makes String() throw. Only
+// primitives are turned into text; anything else becomes ''.
+function toText(v: unknown): string {
+  if (typeof v === 'string') return v;
+  if (typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint') return String(v);
+  return '';
+}
+
+function headerPairsOrNull(v: unknown): HeaderPair[] | null {
+  if (!Array.isArray(v)) return null;
+  return v.filter(Array.isArray).map(([name, value]) => [toText(name), toText(value)] as HeaderPair);
+}
+
+const num = (v: unknown): v is number => typeof v === 'number';
+
+// Row messages are page-forgeable, and every consumer assumes the types the
+// hook emits. Build a fresh object from the fields a row may carry — never a
+// copy of the message, so an own `__proto__` key, a forged search cache
+// (_lcUrl…) or _smFolded can't come along — and coerce each one present
+// (updates are partial, so absent keys stay absent). `restored` rows come from
+// the preserve store and also keep the content script's own bookkeeping.
+function normalizeRowMessage(raw: OverlayMessage, restored = false): OverlayMessage {
+  const src = raw as Record<string, unknown>;
+  const has = (k: string): boolean => Object.prototype.hasOwnProperty.call(src, k);
+  const out: Record<string, unknown> = { id: src.id };
+  for (const k of ['url', 'method', 'pageUrl']) if (has(k)) out[k] = toText(src[k]);
+  for (const k of ['reqBody', 'resBody']) if (has(k)) out[k] = typeof src[k] === 'string' ? src[k] : null;
+  for (const k of ['reqHeaders', 'resHeaders']) if (has(k)) out[k] = headerPairsOrNull(src[k]);
+  if (has('kind')) out.kind = ROW_KINDS.has(src.kind as string) ? src.kind : 'fetch';
+  if (has('status')) {
+    const st = src.status;
+    out.status = (num(st) && Number.isFinite(st)) || TEXT_STATUSES.has(st) ? st : 'error';
+  }
+  // Wrong types only: odd numbers (NaN, Infinity, far future) are left to the
+  // timing guards (hasSaneTiming, formatDuration), which explain them.
+  if (has('ts')) out.ts = num(src.ts) ? src.ts : 0;
+  for (const k of ['ms', 'readTs']) if (has(k) && num(src[k])) out[k] = src[k];
+  if (has('element')) {
+    const el = src.element as { selector?: unknown; label?: unknown } | null;
+    out.element = el && typeof el === 'object' && typeof el.selector === 'string'
+      ? { selector: el.selector, label: typeof el.label === 'string' ? el.label : '' }
+      : null;
+  }
+  const worker = isBgOwnedId(src.id as number);
+  // Only the worker issues nav rows and writes their explanatory note.
+  if (worker) {
+    if (has('note')) out.note = toText(src.note);
+    if (src._liveNav === true) out._liveNav = true;
+  } else if (out.kind === 'nav') {
+    // A live update keeps the row's real kind; a restored or new row is a fetch.
+    if (restored) out.kind = 'fetch'; else delete out.kind;
+  }
+  if (restored) {
+    if (typeof src.loadToken === 'string') out.loadToken = src.loadToken;
+    for (const k of ['connectMs', 'seenAt', 'seenDocStart']) if (num(src[k])) out[k] = src[k];
+    if (Array.isArray(src.messages)) out.messages = src.messages;
+  }
+  return out as unknown as OverlayMessage;
+}
+
+// Shape the hook emits for a frame; anything else is page-forged and dropped.
+function isWellFormedFrame(m: { dir?: unknown; body?: unknown; ts?: unknown }): m is WsMessage {
+  return (m.dir === 'sent' || m.dir === 'recv') && typeof m.body === 'string'
+    && typeof m.ts === 'number' && Number.isFinite(m.ts);
+}
+
+// Frames safe to render: restored rows can carry whatever an older build stored.
+function framesOf(req: ApiRequest): WsMessage[] {
+  return Array.isArray(req.messages) ? req.messages.filter(isWellFormedFrame) : [];
+}
+
 // Merge an update into the row it belongs to. Updates land even while paused —
 // pause only gates *new* entries (see updateExistingRequest's counterpart).
 function updateExistingRequest(existing: ApiRequest, msg: OverlayMessage): void {
@@ -480,8 +563,11 @@ function updateExistingRequest(existing: ApiRequest, msg: OverlayMessage): void 
   // selector can change or drop — invalidate the index when it does.
   const prevSel = existing.element?.selector;
   // Content-script bookkeeping is never taken from a (page-forgeable) message.
-  const { loadToken, connectMs, _liveNav, seenAt, seenDocStart } = existing;
+  const { loadToken, connectMs, _liveNav, seenAt, seenDocStart, messages, kind } = existing;
   Object.assign(existing, msg);
+  // Frames arrive only as __wsMsg deltas, and only the worker issues nav rows.
+  existing.messages = messages;
+  if (!isBgOwnedId(existing.id) && existing.kind === 'nav') existing.kind = kind === 'nav' ? 'fetch' : kind;
   existing.loadToken = loadToken;
   existing.connectMs = connectMs;
   if (!isBgOwnedId(existing.id)) existing._liveNav = _liveNav;
@@ -529,6 +615,9 @@ function insertNewRequest(msg: OverlayMessage): void {
   // Worker rows carry no token: they have their own swimlane (timingGroupKey).
   fresh.loadToken = isBgOwnedId(fresh.id) ? undefined : OV_LOAD_TOKEN;
   fresh.connectMs = undefined;
+  // Frames arrive only as __wsMsg deltas, and only the worker issues nav rows.
+  fresh.messages = undefined;
+  if (!isBgOwnedId(fresh.id) && (fresh.kind === 'nav' || !ROW_KINDS.has(fresh.kind))) fresh.kind = 'fetch';
   if (!isBgOwnedId(fresh.id)) delete fresh._liveNav;
   stampSeen(fresh);
   noteConnectTime(fresh, msg);
@@ -541,9 +630,10 @@ function insertNewRequest(msg: OverlayMessage): void {
   markPreserveDirty(fresh.id);
 }
 
-function handleOverlayMessage(msg: OverlayMessage): void {
-  if (msg.__wsMsg) { applyWsFrame(msg); return; }
-  if (!isSafeId(msg.id)) return;
+function handleOverlayMessage(raw: OverlayMessage): void {
+  if (raw.__wsMsg) { applyWsFrame(raw); return; }
+  if (!isSafeId(raw.id)) return;
+  const msg = normalizeRowMessage(raw) as OverlayMessage & { id: number };
 
   const existing = requests.get(msg.id);
   if (existing) {
@@ -575,8 +665,10 @@ window.addEventListener('message', (e: MessageEvent<OverlayMessage>) => {
   if (!e.data?.__apiOverlay) return;
   const msg = e.data;
   // Ids in the worker's range are only ever issued by the worker. Restored nav
-  // rows keep those (predictable) ids, so a page script must not reach them.
-  if (isBgOwnedId(Number(msg.id ?? msg.wsId))) return;
+  // rows keep those (predictable) ids, so a page script must not reach them —
+  // through either field: a frame carrying an ordinary id and a worker wsId
+  // would otherwise pass a check of just the first one present.
+  if (isBgOwnedId(Number(msg.id)) || isBgOwnedId(Number(msg.wsId))) return;
   // Before activation there is no UI; hold captured requests so they can be
   // replayed once the overlay opens (drainPreActivationBuffer).
   if (mustBuffer()) { bufferPreActivation(msg); return; }
@@ -2035,7 +2127,7 @@ function detailPanelHtml(req: ApiRequest): string {
     (activeTab === 'request' && req.reqBody != null) ||
     (activeTab === 'headers' && ((req.reqHeaders?.length ?? 0) > 0 || (req.resHeaders?.length ?? 0) > 0)) ||
     (activeTab === 'timing' && req.ms != null) ||
-    (activeTab === 'frames' && (req.messages?.length ?? 0) > 0)
+    (activeTab === 'frames' && framesOf(req).length > 0)
   );
   const copyTabBtn = tabIsCopyable
     ? `<button class="ov-copy-tab-btn" data-id="${req.id}" data-tab="${activeTab}" title="Copy ${activeTab}">copy</button>`
@@ -2397,12 +2489,14 @@ function timingPaneHtml(req: ApiRequest): string {
 }
 
 function framesPaneHtml(req: ApiRequest): string {
-  const msgs = req.messages ?? [];
+  // framesOf keeps only well-formed frames, so dir is one of two literals and
+  // ts a finite number; escape anyway, since this is markup.
+  const msgs = framesOf(req);
   const body = msgs.length === 0
     ? '<div class="ov-body-none">No messages yet</div>'
-    : msgs.slice(-100).map(m => `<div class="ov-ws-msg ov-ws-${m.dir}">
+    : msgs.slice(-100).map(m => `<div class="ov-ws-msg ov-ws-${m.dir === 'sent' ? 'sent' : 'recv'}">
             <span class="ov-ws-dir" title="${m.dir === 'sent' ? 'sent' : 'received'}">${m.dir === 'sent' ? '↑' : '↓'}</span>
-            <span class="ov-ws-t">+${m.ts}ms</span>
+            <span class="ov-ws-t">+${escHtml(String(m.ts))}ms</span>
             <pre class="ov-ws-body">${escHtml(m.body.slice(0, 500))}</pre>
           </div>`).join('');
   return `<div class="ov-panel"><div class="ov-ws-thread">${body}</div></div>`;
@@ -2445,8 +2539,9 @@ function rowHtml(req: ApiRequest): string {
 
   const durLabel = formatDuration(req.ms);
 
-  const wsFr = isStream(req) && req.messages?.length
-    ? `<span class="ov-fr">${req.messages.length}fr</span>` : '';
+  const frameCount = framesOf(req).length;
+  const wsFr = isStream(req) && frameCount
+    ? `<span class="ov-fr">${frameCount}fr</span>` : '';
   const tag = KIND_TAGS[req.kind];
   const kindTag = tag ? `<span class="ov-kind-tag" title="${tag.tip}">${tag.label}</span>` : '';
 
@@ -2460,7 +2555,7 @@ function rowHtml(req: ApiRequest): string {
       ${kindTag}${wsFr}
     </div>
     <div class="ov-c ov-c-init${isPage ? '' : ' ov-init-bg'}">${isPage ? '◍' : '◌'} ${escHtml(initiatorLabel(req))}</div>
-    <div class="ov-c ov-c-status s-${bucket}">${statusLabel}</div>
+    <div class="ov-c ov-c-status s-${bucket}">${escHtml(statusLabel)}</div>
     <div class="ov-c ov-c-dur">${durLabel}</div>
     <div class="ov-c ov-c-act">
       <button class="ov-pin-btn${isPinned ? ' on' : ''}" data-id="${req.id}" title="Pin">${isPinned ? '★' : '☆'}</button>
@@ -2899,7 +2994,7 @@ function detailTabText(req: ApiRequest, tab: DetailTab): string {
       return `Duration: ${formatDuration(req.ms)}${connectLine}\nStarted:  ${started}\nKind:     ${req.kind ?? 'fetch'}${relLine.replace('Relative:  ', `Relative:  ${relWhat}`)}`;
     }
     case 'frames':
-      return (req.messages ?? []).slice(-100).map(m => `[${m.dir} +${m.ts}ms] ${m.body}`).join('\n');
+      return framesOf(req).slice(-100).map(m => `[${m.dir} +${m.ts}ms] ${m.body}`).join('\n');
     default: return '';
   }
 }
@@ -3406,29 +3501,46 @@ function exportHAR(): void {
   }
   const encoder = new TextEncoder();
   const byteLen = (s: string | null | undefined): number => s ? encoder.encode(s).length : -1;
-  const toHarHeaders = (hs: HeaderPair[] | null | undefined): { name: string; value: string }[] =>
-    hs ? hs.map(([name, value]) => ({ name, value })) : [];
+  // Rows are page-forgeable: coerce every field to the type HAR wants, so one
+  // forged row (out-of-range ts, BigInt ms, non-array headers) can't throw and
+  // fail the whole export.
+  const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+  const toHarHeaders = (hs: unknown): { name: string; value: string }[] =>
+    Array.isArray(hs)
+      ? hs.filter(Array.isArray).map(([name, value]) => ({ name: String(name), value: String(value) }))
+      : [];
+  const harMs = (ms: unknown): number => (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? ms : 0);
+  const harStart = (ts: unknown): string => {
+    const d = new Date(typeof ts === 'number' && Number.isFinite(ts) && ts > 0 ? ts : Date.now());
+    return Number.isFinite(d.getTime()) ? d.toISOString() : new Date().toISOString();
+  };
 
   const entries = [...requests.values()]
-    .filter(r => !isStream(r) && typeof r.status === 'number')
-    .map(r => ({
-      startedDateTime: new Date(r.ts || Date.now()).toISOString(),
-      time: r.ms ?? 0,
-      request: {
-        method: r.method || 'GET', url: r.url || '', httpVersion: 'HTTP/1.1',
-        headers: toHarHeaders(r.reqHeaders), queryString: parseQuery(r.url),
-        cookies: [], headersSize: -1, bodySize: byteLen(r.reqBody),
-        ...(r.reqBody ? { postData: { mimeType: detectMime(r.reqBody), text: r.reqBody } } : {})
-      },
-      response: {
-        status: r.status as number, statusText: '', httpVersion: 'HTTP/1.1',
-        headers: toHarHeaders(r.resHeaders), cookies: [],
-        content: { size: byteLen(r.resBody), mimeType: detectMime(r.resBody), text: r.resBody ?? '' },
-        redirectURL: '', headersSize: -1, bodySize: byteLen(r.resBody)
-      },
-      cache: {},
-      timings: { send: 0, wait: r.ms ?? 0, receive: 0 }
-    }));
+    .filter(r => !isStream(r) && typeof r.status === 'number' && Number.isFinite(r.status))
+    .map(r => {
+      const url = str(r.url) ?? '';
+      const reqBody = str(r.reqBody);
+      const resBody = str(r.resBody);
+      const ms = harMs(r.ms);
+      return {
+        startedDateTime: harStart(r.ts),
+        time: ms,
+        request: {
+          method: str(r.method) || 'GET', url, httpVersion: 'HTTP/1.1',
+          headers: toHarHeaders(r.reqHeaders), queryString: parseQuery(url),
+          cookies: [], headersSize: -1, bodySize: byteLen(reqBody),
+          ...(reqBody ? { postData: { mimeType: detectMime(reqBody), text: reqBody } } : {})
+        },
+        response: {
+          status: r.status as number, statusText: '', httpVersion: 'HTTP/1.1',
+          headers: toHarHeaders(r.resHeaders), cookies: [],
+          content: { size: byteLen(resBody), mimeType: detectMime(resBody), text: resBody ?? '' },
+          redirectURL: '', headersSize: -1, bodySize: byteLen(resBody)
+        },
+        cache: {},
+        timings: { send: 0, wait: ms, receive: 0 }
+      };
+    });
 
   const har = { log: { version: '1.2', creator: { name: 'CalloutAPI', version: '1.0' }, pages: [], entries } };
   const blob = new Blob([JSON.stringify(har)], { type: 'application/json' });

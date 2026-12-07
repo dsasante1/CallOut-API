@@ -71,28 +71,28 @@ describe('handleOverlayMessage — websocket frames', () => {
 
   it('appends frames to the parent connection', () => {
     wsConn()
-    post({ __wsMsg: true, wsId: 1, dir: 'send', body: 'hello', ts: 1 })
+    post({ __wsMsg: true, wsId: 1, dir: 'sent', body: 'hello', ts: 1 })
     post({ __wsMsg: true, wsId: 1, dir: 'recv', body: 'world', ts: 2 })
     expect(ov.requests.get(1).messages).toEqual([
-      { dir: 'send', body: 'hello', ts: 1 },
+      { dir: 'sent', body: 'hello', ts: 1 },
       { dir: 'recv', body: 'world', ts: 2 },
     ])
   })
 
   it('drops frames whose connection is unknown', () => {
-    post({ __wsMsg: true, wsId: 99, dir: 'send', body: 'x', ts: 1 })
+    post({ __wsMsg: true, wsId: 99, dir: 'sent', body: 'x', ts: 1 })
     expect(ov.requests.size).toBe(0)
   })
 
   it('ignores frames with an unsafe wsId', () => {
     wsConn()
-    post({ __wsMsg: true, wsId: -3, dir: 'send', body: 'x', ts: 1 })
+    post({ __wsMsg: true, wsId: -3, dir: 'sent', body: 'x', ts: 1 })
     expect(ov.requests.get(1).messages).toBeUndefined()
   })
 
   it('ignores incomplete frames', () => {
     wsConn()
-    post({ __wsMsg: true, wsId: 1, dir: 'send', ts: 1 })          // no body
+    post({ __wsMsg: true, wsId: 1, dir: 'sent', ts: 1 })          // no body
     post({ __wsMsg: true, wsId: 1, body: 'x', ts: 1 })            // no dir
     expect(ov.requests.get(1).messages).toEqual([])
   })
