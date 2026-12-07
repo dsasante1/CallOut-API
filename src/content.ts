@@ -469,7 +469,7 @@ function applyWsFrame(msg: OverlayMessage): void {
   if (!conn || !isStream(conn)) return;
   if (!Array.isArray(conn.messages)) conn.messages = [];
   if (isWellFormedFrame(msg)) {
-    const wsmsg: WsMessage = { dir: msg.dir, body: msg.body, ts: msg.ts };
+    const wsmsg: WsMessage = { dir: msg.dir, body: msg.body.slice(0, MAX_FRAME_BODY_CHARS), ts: msg.ts };
     conn.messages.push(wsmsg);
     // Send as a delta so the SW appends instead of re-serializing the
     // entire (growing) messages array on every chatty-WS tick.
@@ -485,14 +485,18 @@ const ROW_KINDS: ReadonlySet<string> = new Set(['fetch', 'xhr', 'ws', 'sse', 'be
 const TEXT_STATUSES: ReadonlySet<unknown> = new Set(['pending', 'error', 'closed', 'sent']);
 
 // Size caps for page-supplied fields. Real traffic sits far below them; the
-// hook already caps bodies at the same 25M (MAX_BODY_BYTES in injected.ts), but
-// a forged message skips the hook. Unbounded, one huge header list stalls the
-// headers pane and one huge field overflows the tab's storage.session quota.
+// hook already caps bodies at the same 25M and frames at 10K (MAX_BODY_BYTES,
+// MAX_WS_BODY_BYTES in injected.ts), but a forged message skips the hook.
+// Unbounded, one huge header list stalls the headers pane. They bound a row,
+// not the tab: many large rows can still exceed storage.session's ~10MB quota
+// (the preserved copy also trims bodies — trimForPreserve).
 const MAX_FIELD_CHARS = 65_536;
 const MAX_HEADER_PAIRS = 500;
 const MAX_HEADER_NAME_CHARS = 1_024;
 const MAX_HEADER_VALUE_CHARS = 16_384;
+const MAX_HEADER_LIST_CHARS = 256_000;
 const MAX_BODY_CHARS = 25_000_000;
+const MAX_FRAME_BODY_CHARS = 10_000;
 
 // Structured clone keeps strings, numbers, BigInt, Date, plain objects — and an
 // object whose toString is not callable, which makes String() throw. Only
@@ -506,10 +510,14 @@ function toText(v: unknown): string {
 function headerPairsOrNull(v: unknown): HeaderPair[] | null {
   if (!Array.isArray(v)) return null;
   const pairs: HeaderPair[] = [];
+  let total = 0;
   for (const p of v) {
     if (pairs.length >= MAX_HEADER_PAIRS) break;
     if (Array.isArray(p)) {
-      pairs.push([toText(p[0]).slice(0, MAX_HEADER_NAME_CHARS), toText(p[1]).slice(0, MAX_HEADER_VALUE_CHARS)]);
+      const pair: HeaderPair = [toText(p[0]).slice(0, MAX_HEADER_NAME_CHARS), toText(p[1]).slice(0, MAX_HEADER_VALUE_CHARS)];
+      total += pair[0].length + pair[1].length;
+      if (total > MAX_HEADER_LIST_CHARS) break;   // whole list, not just each pair
+      pairs.push(pair);
     }
   }
   return pairs;
@@ -559,7 +567,7 @@ function normalizeRowMessage(raw: OverlayMessage, restored = false): OverlayMess
   if (restored) {
     if (typeof src.loadToken === 'string') out.loadToken = src.loadToken;
     for (const k of ['connectMs', 'seenAt', 'seenDocStart']) if (num(src[k])) out[k] = src[k];
-    if (Array.isArray(src.messages)) out.messages = src.messages;
+    if (Array.isArray(src.messages)) out.messages = src.messages.slice(-MAX_WS_MESSAGES_PER_CONN);
   }
   return out as unknown as OverlayMessage;
 }

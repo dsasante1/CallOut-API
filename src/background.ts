@@ -180,6 +180,11 @@ async function handleClear(tabId: number): Promise<void> {
     bgClearGen.set(tabId, bgTabGen(tabId) + 1);
     for (const [rid, f] of bgNavFlights) if (f.tabId === tabId) bgNavFlights.delete(rid);
     await bgDropTabStore(tabId);
+    // The log is empty now. Keep that in memory, so a storage remove that
+    // failed can't hand the old log back on the next read; and write an empty
+    // list over it so the next worker instance doesn't reload it either.
+    preservedByTab.set(tabId, Promise.resolve(new Map()));
+    await persistTabStore(tabId, new Map());
   });
 }
 
