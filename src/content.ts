@@ -31,6 +31,21 @@ interface ApiRequest {
   // several times per request (pending → status → body) and only the first
   // terminal emit should increment a call count.
   _smFolded?: boolean;
+  // In memory only: set on worker nav rows that arrived live via ov-nav, which
+  // the worker keeps updating with the same id. Never preserved (worker rows are
+  // not sent back to the preserve store), so a restored copy lacks it.
+  _liveNav?: boolean;
+  // The document load this row was captured in (OV_LOAD_TOKEN); preserved, so a
+  // restored row knows whether it came from this page. Absent on worker rows.
+  loadToken?: string;
+  // WebSocket/SSE only: time to establish the connection, from the open emit.
+  connectMs?: number;
+  // Isolated-world wall clock at the last capture update; bounds how late a row
+  // may claim to start or end (see hasSaneTiming). Preserved.
+  seenAt?: number;
+  // This document's start as the same clock read it at seenAt. Follows a system
+  // clock step, so it bounds how early this page's rows may start. Preserved.
+  seenDocStart?: number;
   reqBody?: string | null;
   resBody?: string | null;
   // When the page itself first read the response body (see injected.ts). Starts
@@ -464,7 +479,14 @@ function updateExistingRequest(existing: ApiRequest, msg: OverlayMessage): void 
   // element is re-evaluated on updates (e.g. the response emit), so the
   // selector can change or drop — invalidate the index when it does.
   const prevSel = existing.element?.selector;
+  // Content-script bookkeeping is never taken from a (page-forgeable) message.
+  const { loadToken, connectMs, _liveNav, seenAt, seenDocStart } = existing;
   Object.assign(existing, msg);
+  existing.loadToken = loadToken;
+  existing.connectMs = connectMs;
+  if (!isBgOwnedId(existing.id)) existing._liveNav = _liveNav;
+  stampSeen(existing, seenAt, seenDocStart);
+  noteConnectTime(existing, msg);
   if (msg.element !== undefined && existing.element?.selector !== prevSel) requestsRev++;
   refreshSearchCache(existing, msg);
   // sync pin by key
@@ -472,11 +494,44 @@ function updateExistingRequest(existing: ApiRequest, msg: OverlayMessage): void 
   markPreserveDirty(existing.id);
 }
 
+// Isolated-world clock readings at the row's capture updates (the page can't
+// patch this world's Date or performance). For a row's lifetime the bounds only
+// widen: a request in flight across a suspend or a forward clock step (Date.now
+// jumps, performance.now doesn't) keeps its earliest document-start estimate,
+// and one in flight across a step back keeps its latest receipt time. The
+// previous values come from the row itself, never from a message.
+function stampSeen(row: ApiRequest, prevSeenAt?: number, prevDocStart?: number): void {
+  const now = Date.now();
+  const docStart = now - performance.now();
+  row.seenAt = typeof prevSeenAt === 'number' && prevSeenAt > now ? prevSeenAt : now;
+  row.seenDocStart = typeof prevDocStart === 'number' && prevDocStart < docStart ? prevDocStart : docStart;
+}
+
+// A worker nav row only moves forward (pending → status). An older pending copy
+// arriving after the row completed — a buffered push replayed after hydrate
+// restored the finished row, or a late push after a bfcache refresh — is stale.
+function isStaleNavUpdate(existing: ApiRequest, msg: OverlayMessage): boolean {
+  return isBgOwnedId(existing.id) && existing.status !== 'pending' && msg.status === 'pending';
+}
+
+// A stream's ms is overwritten with the connection's lifetime when it closes, so
+// keep the connect time from the open emit (ws 101, sse 200) for the timing pane.
+function noteConnectTime(row: ApiRequest, msg: OverlayMessage): void {
+  if (row.connectMs !== undefined || !isStream(row)) return;
+  if (typeof msg.status === 'number' && typeof msg.ms === 'number') row.connectMs = msg.ms;
+}
+
 function insertNewRequest(msg: OverlayMessage): void {
   // Stamped here rather than in the injected hook, so an SPA route change is
   // reflected without the hook needing to watch history.
   // Nav rows arrive with pageUrl already set: the document they loaded.
   const fresh = { ...msg, pageUrl: msg.pageUrl ?? location.href } as ApiRequest;
+  // Worker rows carry no token: they have their own swimlane (timingGroupKey).
+  fresh.loadToken = isBgOwnedId(fresh.id) ? undefined : OV_LOAD_TOKEN;
+  fresh.connectMs = undefined;
+  if (!isBgOwnedId(fresh.id)) delete fresh._liveNav;
+  stampSeen(fresh);
+  noteConnectTime(fresh, msg);
   refreshSearchCache(fresh, msg);
   requests.set(fresh.id, fresh);
   requestsRev++;   // new triggering-element → id mapping
@@ -492,6 +547,7 @@ function handleOverlayMessage(msg: OverlayMessage): void {
 
   const existing = requests.get(msg.id);
   if (existing) {
+    if (isStaleNavUpdate(existing, msg)) return;
     updateExistingRequest(existing, msg);
   } else {
     if (msg.readTs !== undefined) return;   // read report for a trimmed/unknown request
@@ -531,7 +587,7 @@ window.addEventListener('message', (e: MessageEvent<OverlayMessage>) => {
 // as the page hook's messages once it is here.
 function receiveNavRow(raw: unknown): void {
   if (!raw || typeof raw !== 'object') return;
-  const msg = { ...(raw as OverlayMessage), kind: 'nav' } as OverlayMessage;
+  const msg = { ...(raw as OverlayMessage), kind: 'nav', _liveNav: true } as OverlayMessage;
   if (!isSafeId(msg.id) || !isBgOwnedId(msg.id)) return;
   if (mustBuffer()) { bufferPreActivation(msg); return; }
   handleOverlayMessage(msg);
@@ -555,6 +611,7 @@ chrome.runtime.onMessage.addListener((msg: { action: string; value?: unknown }, 
       chrome.storage.local.set({ ovVisible: panelVisible });
       const panel = $('ov-panel');
       if (panel) panel.style.setProperty('display', panelVisible ? 'flex' : 'none', 'important');
+      if (panelVisible) renderDock(); else syncTimingTicker();
       sendResponse({ visible: panelVisible });
       break;
     }
@@ -2032,7 +2089,7 @@ function detailHeadHtml(req: ApiRequest): string {
       <button class="ov-pin-btn ov-dh-pin${isPinned ? ' on' : ''}" data-id="${req.id}" title="Pin">${isPinned ? '★ pinned' : '☆ pin'}</button>
       <button class="ov-dh-close" data-id="${req.id}" title="Close inspector">✕</button>
     </div>
-    <div class="ov-dh-url"><span class="ov-dh-origin">${escHtml(origin)}</span><span class="ov-dh-path">${escHtml(path)}</span></div>
+    <div class="ov-dh-url" title="${escHtml(req.url)}"><span class="ov-dh-origin">${escHtml(origin)}</span><span class="ov-dh-path">${escHtml(path)}</span></div>
     ${trigger}
   </div>`;
 }
@@ -2090,18 +2147,252 @@ function headersPaneHtml(req: ApiRequest): string {
 // Everything here is measured. The hook times the call from the page's own
 // context, so start-to-finish is all it can see — there is no DNS/TCP/TTFB
 // breakdown to show, and inventing one would be worse than omitting it.
+// How far past "now" a row may claim to start or end before the timing pane
+// treats it as forged. Leaves room for a page that runs its clock slightly ahead.
+const TIMING_FUTURE_SLACK_MS = 60_000;
+
+// Identifies the document this content script runs in. Stamped on every row it
+// captures and carried through the preserve store, so "this page" never depends
+// on a clock: the page can patch the Date.now() the hook stamps ts with, and
+// timeOrigin can go stale across a suspend. Unknown to the page (isolated world).
+const OV_LOAD_TOKEN = (() => {
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+})();
+
+// This document's start on the content script's own wall clock (the isolated
+// world's Date can't be patched by the page); lower bound for this page's rows
+// that have no seenDocStart. A prerendered page starts at prerender, which only
+// widens it.
+const OV_DOC_START_WALL = Date.now() - performance.now();
+
+// Rows restored from before tokens existed share one "earlier" bucket.
+const LEGACY_LOAD_KEY = 'legacy';
+
+// Worker nav rows have their own swimlane: they are compared only with each
+// other, never matched to a page load. (Matching by time guessed wrong for
+// aborted navigations, redirects, bfcache restores and prerenders.)
+const NAV_TIMING_KEY = 'nav';
+
+// The worker pushes a starting navigation's row to the frame before the next
+// document commits, so on a back/forward-cache restore this page can hold the
+// next document's pending nav row. Nothing pushed before the hide can still
+// complete here.
+// The worker kept saving those rows while this page sat in the cache, though,
+// so pick up any that finished from the store.
+// Only an active overlay asks, and only when it shows a pending worker row: a
+// dormant page (any site, allowlisted or not) must never pull the tab's log.
+window.addEventListener('pageshow', (e: PageTransitionEvent) => {
+  if (!e.persisted) return;
+  // A dormant page may hold such a push in its pre-activation buffer; it can't
+  // complete either. Local only: nothing is fetched until the overlay is active.
+  for (const m of preActivationBuffer) if (isBgOwnedId(Number(m.id))) delete m._liveNav;
+  if (!activated) return;
+  for (const r of requests.values()) if (isBgOwnedId(r.id)) delete r._liveNav;
+  scheduleRenderUnlessPaused();
+  refreshFinishedNavRows();
+});
+
+function refreshFinishedNavRows(): void {
+  let anyPending = false;
+  for (const r of requests.values()) if (isBgOwnedId(r.id) && r.status === 'pending') { anyPending = true; break; }
+  if (!anyPending) return;
+  try {
+    chrome.runtime.sendMessage({ action: 'ov-get-preserved' }, (resp: { reqs?: ApiRequest[] } | undefined) => {
+      swallowLastError();
+      if (!Array.isArray(resp?.reqs)) return;
+      let changed = false;
+      for (const stored of resp.reqs) {
+        if (!stored || !isSafeId(stored.id) || !isBgOwnedId(stored.id) || stored.status === 'pending') continue;
+        const shown = requests.get(stored.id);
+        if (shown?.status !== 'pending') continue;
+        updateExistingRequest(shown, stored as OverlayMessage);
+        changed = true;
+      }
+      if (changed) scheduleRenderUnlessPaused();
+    });
+  } catch { /* see flushPreserve */ }
+}
+
+// Whether a page row was captured in the document this content script runs in.
+function inCurrentLoad(r: ApiRequest): boolean {
+  return !isBgOwnedId(r.id) && r.loadToken === OV_LOAD_TOKEN;
+}
+
+// The timing figure a row is ranked by. A WebSocket/SSE row's ms becomes how long
+// the connection stayed open once it closes, so streams are ranked by the time
+// it took to connect, recorded when the open event arrived.
+function timingMs(r: ApiRequest): number | undefined {
+  return isStream(r) ? r.connectMs : r.ms;
+}
+
+// Capture rows are page-forgeable; one with an impossible time (non-finite,
+// negative, ending after it was received, or a current-page row starting before
+// this document did) would collapse every real row's position, so the timing
+// pane ignores it. Both bounds are read on the isolated world's clock at the
+// row's last update (seenAt, seenDocStart), so a system-clock step in either
+// direction doesn't hide rows captured before or after it.
+function hasSaneTiming(r: ApiRequest): boolean {
+  const ms = timingMs(r);
+  if (!Number.isFinite(r.ts) || r.ts <= 0) return false;
+  if (ms != null && (!Number.isFinite(ms) || ms < 0)) return false;
+  const latest = (r.seenAt ?? Date.now()) + TIMING_FUTURE_SLACK_MS;
+  if (r.ts > latest || r.ts + (ms ?? 0) > latest) return false;
+  const docStart = r.seenDocStart ?? OV_DOC_START_WALL;
+  return !(r.loadToken === OV_LOAD_TOKEN && r.ts < docStart - TIMING_FUTURE_SLACK_MS);
+}
+
+// A pending row that can still complete. A positive non-worker id only ever
+// comes from this document's hook (restored rows are re-keyed negative), so no
+// clock is consulted; a worker nav row counts while the worker is still pushing
+// updates for it. Restored rows never receive a later completion.
+function canStillComplete(r: ApiRequest): boolean {
+  if (r.status !== 'pending') return false;
+  if (isBgOwnedId(r.id)) return r._liveNav === true;
+  // A stream that already connected and is retrying is ranked by connect time,
+  // which is known; drawing its retry wait to now would mix the two measures.
+  if (isStream(r) && r.connectMs !== undefined) return false;
+  return r.id > 0;
+}
+
+// Which swimlane a row belongs to: all of the tab's navigations together, or the
+// page load a page row was captured in (its token).
+function timingGroupKey(r: ApiRequest): string {
+  if (isBgOwnedId(r.id)) return NAV_TIMING_KEY;
+  return r.loadToken ?? LEGACY_LOAD_KEY;
+}
+
+// Rows the timing pane compares a request against: the same swimlane, so other
+// pages don't squeeze this one into a sliver, and the same family, so a stream's
+// connect time is never ranked against a request's round trip.
+function timingPeers(req: ApiRequest): ApiRequest[] {
+  const selfKey = timingGroupKey(req);
+  const selfStream = isStream(req);
+  const peers: ApiRequest[] = [];
+  for (const r of requests.values()) {
+    if (hasSaneTiming(r) && isStream(r) === selfStream && timingGroupKey(r) === selfKey) peers.push(r);
+  }
+  return peers;
+}
+
+function timingScopeLabel(req: ApiRequest): string {
+  if (isBgOwnedId(req.id)) return 'this tab\'s navigations';
+  return inCurrentLoad(req) ? 'this page' : 'an earlier page';
+}
+
+function timingNoun(req: ApiRequest, n: number): string {
+  let noun = 'request';
+  if (isBgOwnedId(req.id)) noun = 'navigation';
+  else if (isStream(req)) noun = 'connection';
+  return `${n} ${noun}${n !== 1 ? 's' : ''}`;
+}
+
+// Left offset (%) of a lane bar. The track clips overflow, so a bar starting at
+// the window's right edge (the latest row, or one with no recorded ms) is pulled
+// back by its own width to stay visible.
+function laneLeft(offsetMs: number, windowMs: number, widthPct: number): string {
+  return Math.max(0, Math.min(offsetMs / windowMs * 100, 100 - widthPct)).toFixed(2);
+}
+
+function timingNoteText(req: ApiRequest): string {
+  if (req.kind === 'nav') return 'Timed by the browser from request start to the last byte of the response.';
+  if (isStream(req)) return 'Connect time is measured from the page, from opening the connection until it was established.';
+  return 'Measured end-to-end from the page. A per-phase breakdown would need Resource Timing data, which this build does not read.';
+}
+
 function timingPaneHtml(req: ApiRequest): string {
   const pending = req.status === 'pending';
-  const started = req.ts ? new Date(req.ts).toLocaleTimeString(undefined, { hour12: false }) : '—';
+  const live = canStillComplete(req);
+  const sane = hasSaneTiming(req);
+  const started = sane ? new Date(req.ts).toLocaleTimeString(undefined, { hour12: false }) : '—';
+  // A stream that connected and is now retrying still has a known connect time.
+  const reconnecting = pending && isStream(req) && req.connectMs !== undefined;
+  let durLabel = 'no response recorded';
+  if (live) durLabel = 'measuring…';
+  else if (reconnecting) durLabel = 'reconnecting…';
+  else if (!pending) durLabel = formatDuration(req.ms);
+  const summary = `<div class="ov-tm-summary">
+      <span class="ov-tm-dur-big">${escHtml(durLabel)}</span>
+      <span class="ov-tm-sep">·</span>
+      <span class="ov-tm-meta-txt">started ${escHtml(started)}</span>
+      <span class="ov-tm-sep">·</span>
+      <span class="ov-tm-meta-txt">${escHtml(req.kind ?? 'fetch')}</span>
+    </div>`;
+  if (!sane) {
+    return `<div class="ov-panel">${summary}<div class="ov-kv-note">${timingNoteText(req)}</div></div>`;
+  }
+
+  // A request still in flight has no ms yet; draw it to "now" so a long wait is
+  // visible. Only a selected row that can still complete does this: other
+  // pending rows, and orphaned ones that never will, must not stretch the window
+  // or show a duration nobody measured.
+  const ownMs = timingMs(req);
+  const selfMs = live ? Math.max(0, Date.now() - req.ts) : (ownMs ?? 0);
+  const peers = timingPeers(req);
+
+  let minTs = req.ts;
+  let maxEnd = req.ts + selfMs;
+  let maxMs = ownMs ?? 0;
+  let reqCount = 0;
+  for (const r of peers) {
+    const ms = timingMs(r) ?? 0;
+    reqCount++;
+    if (r.ts < minTs) minTs = r.ts;
+    if (r.ts + ms > maxEnd) maxEnd = r.ts + ms;
+    if (ms > maxMs) maxMs = ms;
+  }
+  const sessionWindow = Math.max(1, maxEnd - minTs);
+
+  // Swimlane: one thin tick per captured request, this request highlighted.
+  const ticks: string[] = [];
+  for (const r of peers) {
+    if (r.id === req.id) continue;
+    const wNum = Math.max(0.4, (timingMs(r) ?? 0) / sessionWindow * 100);
+    const left = laneLeft(r.ts - minTs, sessionWindow, wNum);
+    ticks.push(`<div class="ov-tm-tick" style="left:${left}%;width:${wNum.toFixed(2)}%"></div>`);
+  }
+  const selfWNum = Math.max(1, selfMs / sessionWindow * 100);
+  const selfLeft = laneLeft(req.ts - minTs, sessionWindow, selfWNum);
+
+  const durPct = maxMs > 0 && ownMs != null
+    ? Math.max(1, ownMs / maxMs * 100).toFixed(2) : '0';
+  const countLabel = timingNoun(req, reqCount);
+  const scope = timingScopeLabel(req);
+
+  const sessionSection = `
+    <div class="ov-tm-section">
+      <div class="ov-detail-label">Position in ${scope} · ${countLabel}</div>
+      <div class="ov-tm-track">
+        ${ticks.join('')}
+        <div class="ov-tm-self${live ? ' ov-tm-self-pending' : ''}" style="left:${selfLeft}%;width:${selfWNum.toFixed(2)}%"></div>
+      </div>
+      <div class="ov-tm-axis">
+        <span>+0</span>
+        <span>${escHtml(formatDuration(sessionWindow))}</span>
+      </div>
+    </div>`;
+
+  const slowest = maxMs === ownMs
+    ? '<span class="ov-tm-dur-ctx">· slowest in set</span>'
+    : `<span class="ov-tm-dur-ctx">· slowest: ${escHtml(formatDuration(maxMs))}</span>`;
+  const durSection = (!pending || reconnecting) && ownMs != null ? `
+    <div class="ov-tm-section">
+      <div class="ov-detail-label">${isStream(req) ? 'Connect time' : 'Duration'} · relative to ${scope}</div>
+      <div class="ov-tm-dur-track">
+        <div class="ov-tm-dur-bar" style="width:${durPct}%"></div>
+      </div>
+      <div class="ov-tm-dur-meta">
+        <span class="ov-tm-dur-val">${escHtml(formatDuration(ownMs))}</span>
+        ${slowest}
+      </div>
+    </div>` : '';
+
   return `<div class="ov-panel">
-    <div class="ov-kv">
-      <div class="ov-kv-k">Duration</div><div class="ov-kv-v">${pending ? 'measuring…' : formatDuration(req.ms)}</div>
-      <div class="ov-kv-k">Started</div><div class="ov-kv-v">${escHtml(started)}</div>
-      <div class="ov-kv-k">Kind</div><div class="ov-kv-v">${escHtml(req.kind ?? 'fetch')}</div>
-    </div>
-    <div class="ov-kv-note">${req.kind === 'nav'
-      ? 'Timed by the browser from request start to the last byte of the response.'
-      : 'Measured from the page, so this is the whole round trip. A per-phase breakdown would need the browser\'s Resource Timing data, which this build does not read.'}</div>
+    ${summary}
+    ${sessionSection}
+    ${durSection}
+    <div class="ov-kv-note">${timingNoteText(req)}</div>
   </div>`;
 }
 
@@ -2119,7 +2410,9 @@ function framesPaneHtml(req: ApiRequest): string {
 
 // '—' when the request never completed, ms under a second, otherwise seconds.
 function formatDuration(ms: number | undefined): string {
-  if (ms == null) return '—';
+  // ms is page-sourced: a forged BigInt would throw below, and NaN/Infinity or a
+  // negative value is not a duration anyone measured.
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '—';
   if (ms < 1000) return `${ms}ms`;
   return `${(ms / 1000).toFixed(2)}s`;
 }
@@ -2359,6 +2652,7 @@ function selectedRequestId(): number | null {
 }
 
 function closeDock(): void {
+  syncTimingTicker();
   const dock = $('ov-dock');
   if (!dock) return;
   dock.innerHTML = '';
@@ -2367,13 +2661,57 @@ function closeDock(): void {
 
 function renderDock(): void {
   const dock = $('ov-dock');
-  if (!dock) return;
+  if (!dock) { syncTimingTicker(); return; }
   const id = currentView === 'map' ? null : selectedRequestId();
   const req = id == null ? undefined : requests.get(id);
   if (!req) { closeDock(); return; }
   dock.toggleAttribute('hidden', false);
   dock.innerHTML = detailPanelHtml(req);
   mountVisibleJsonTrees(dock);
+  syncTimingTicker(req);
+}
+
+// While the timing tab shows a request that is still in flight, redraw once a
+// second so its bar keeps growing on a quiet page (renders are otherwise driven
+// by incoming traffic). Stops on completion, tab change, close or deactivate.
+const TIMING_TICK_MS = 1000;
+let timingTicker: ReturnType<typeof setInterval> | null = null;
+
+function syncTimingTicker(req?: ApiRequest): void {
+  const tab = req ? detailTabs.get(req.id) ?? detailTabsFor(req)[0] : undefined;
+  const shown = dockState === 'panel' && panelVisible;
+  const want = activated && shown && !!req && tab === 'timing' && canStillComplete(req) && hasSaneTiming(req);
+  if (want && timingTicker === null) {
+    timingTicker = setInterval(tickTimingPane, TIMING_TICK_MS);
+  } else if (!want && timingTicker !== null) {
+    clearInterval(timingTicker);
+    timingTicker = null;
+  }
+}
+
+// One tick: only the swimlane (bars and axis) moves while a request is in
+// flight, so swap just those and leave the rest of the pane alone — rebuilding
+// the dock every second would wipe the user's text selection and hover. Falls
+// back to a full render when anything else changed (tab, selection, completion).
+function tickTimingPane(): void {
+  const dock = $('ov-dock');
+  const id = currentView === 'map' ? null : selectedRequestId();
+  const req = id == null ? undefined : requests.get(id);
+  const track = dock?.querySelector('.ov-tm-track');
+  const axis = dock?.querySelector('.ov-tm-axis');
+  const tab = req ? detailTabs.get(req.id) ?? detailTabsFor(req)[0] : undefined;
+  if (!req || !track || !axis || tab !== 'timing' || !canStillComplete(req)) { renderDock(); return; }
+  const fresh = document.createElement('template');
+  fresh.innerHTML = timingPaneHtml(req);
+  const freshTrack = fresh.content.querySelector('.ov-tm-track');
+  const freshAxis = fresh.content.querySelector('.ov-tm-axis');
+  // The lane's label carries the peer count; if an update (landing while
+  // paused, say) changed it, the bars alone would disagree with it.
+  const label = track.parentElement?.querySelector('.ov-detail-label');
+  const freshLabel = freshTrack?.parentElement?.querySelector('.ov-detail-label');
+  if (!freshTrack || !freshAxis || label?.textContent !== freshLabel?.textContent) { renderDock(); return; }
+  track.innerHTML = freshTrack.innerHTML;
+  axis.innerHTML = freshAxis.innerHTML;
 }
 
 function viewBodyHtml(visible: ApiRequest[]): string {
@@ -2543,8 +2881,22 @@ function detailTabText(req: ApiRequest, tab: DetailTab): string {
       return `-- Request --\n${fmt(req.reqHeaders)}\n\n-- Response --\n${fmt(req.resHeaders)}`;
     }
     case 'timing': {
-      const started = req.ts ? new Date(req.ts).toISOString() : '—';
-      return `Duration: ${formatDuration(req.ms)}\nStarted: ${started}\nKind: ${req.kind ?? 'fetch'}`;
+      // toISOString throws on an out-of-range (forged) ts; never fail the copy.
+      const sane = hasSaneTiming(req);
+      const started = sane ? new Date(req.ts).toISOString() : '—';
+      const ownMs = timingMs(req);
+      let maxMs = ownMs ?? 0;
+      let reqCount = 0;
+      for (const r of timingPeers(req)) { reqCount++; if ((timingMs(r) ?? 0) > maxMs) maxMs = timingMs(r) ?? 0; }
+      const among = isBgOwnedId(req.id)
+        ? `${timingNoun(req, reqCount)} in this tab`
+        : `${reqCount} on ${timingScopeLabel(req)}`;
+      const relLine = sane && ownMs != null && maxMs > 0
+        ? `\nRelative:  ${(ownMs / maxMs * 100).toFixed(0)}% of slowest (${formatDuration(maxMs)}) · ${among}`
+        : '';
+      const connectLine = isStream(req) ? `\nConnect:  ${formatDuration(req.connectMs)}` : '';
+      const relWhat = isStream(req) ? 'connect time, ' : '';
+      return `Duration: ${formatDuration(req.ms)}${connectLine}\nStarted:  ${started}\nKind:     ${req.kind ?? 'fetch'}${relLine.replace('Relative:  ', `Relative:  ${relWhat}`)}`;
     }
     case 'frames':
       return (req.messages ?? []).slice(-100).map(m => `[${m.dir} +${m.ts}ms] ${m.body}`).join('\n');
@@ -2769,6 +3121,7 @@ function dockAsPill(panel: HTMLElement | null, pill: HTMLElement | null): void {
 function setDockState(next: DockState): void {
   if (next === dockState) return;
   dockState = next;
+  syncTimingTicker();   // stops while pilled/hidden; renderDock restarts it on expand
   resetPanelDodge();
   chrome.storage.local.set({ ovDockState: next });
   const panel = $('ov-panel');
@@ -4202,6 +4555,10 @@ function injectStyles(): void {
       color: var(--ov-text-muted) !important;
       word-break: break-all !important;
       line-height: 1.5 !important;
+      display: -webkit-box !important;
+      -webkit-line-clamp: 2 !important;
+      -webkit-box-orient: vertical !important;
+      overflow: hidden !important;
     }
     .ov-dh-path { color: var(--ov-title) !important; font-weight: 600 !important; }
     .ov-dh-trigger {
@@ -4465,21 +4822,6 @@ function injectStyles(): void {
     .ov-body-none { font-size: calc(10px * var(--ov-font-scale,1)) !important; color: var(--ov-text-ghost) !important; font-style: italic !important; }
 
     /* ── Timing ── */
-    .ov-kv {
-      display: grid !important;
-      grid-template-columns: 88px 1fr !important;
-      gap: 3px 10px !important;
-      font-size: calc(10px * var(--ov-font-scale,1)) !important;
-    }
-    .ov-kv-k {
-      color: var(--ov-text-faint) !important;
-      font-size: calc(9px * var(--ov-font-scale,1)) !important;
-      font-weight: 600 !important;
-      letter-spacing: .06em !important;
-      text-transform: uppercase !important;
-      padding: 2px 0 !important;
-    }
-    .ov-kv-v { color: var(--ov-text) !important; font-weight: 600 !important; padding: 2px 0 !important; }
     /* Explains an absence rather than warning about bad data, so it is set as
        quiet body text, not as a caution. */
     .ov-kv-note {
@@ -4488,6 +4830,94 @@ function injectStyles(): void {
       color: var(--ov-text-ghost) !important;
       line-height: 1.55 !important;
       font-family: var(--ov-font-family,'IBM Plex Sans',system-ui,sans-serif) !important;
+    }
+
+    /* ── Timing pane ── */
+    .ov-tm-summary {
+      display: flex !important;
+      align-items: baseline !important;
+      gap: 8px !important;
+      margin-bottom: 16px !important;
+    }
+    .ov-tm-dur-big {
+      font-size: calc(16px * var(--ov-font-scale,1)) !important;
+      font-weight: 700 !important;
+      color: var(--ov-title) !important;
+      letter-spacing: -.02em !important;
+    }
+    .ov-tm-sep {
+      color: var(--ov-text-ghost) !important;
+      font-size: calc(10px * var(--ov-font-scale,1)) !important;
+    }
+    .ov-tm-meta-txt {
+      font-size: calc(10px * var(--ov-font-scale,1)) !important;
+      color: var(--ov-text-muted) !important;
+    }
+    .ov-tm-section { margin-bottom: 16px !important; }
+    /* Swimlane track */
+    .ov-tm-track {
+      position: relative !important;
+      height: 24px !important;
+      background: var(--ov-bg-2) !important;
+      border: 1px solid var(--ov-border-soft) !important;
+      border-radius: var(--ov-r-sm) !important;
+      overflow: hidden !important;
+      margin-bottom: 4px !important;
+    }
+    .ov-tm-tick {
+      position: absolute !important;
+      top: 7px !important;
+      height: 10px !important;
+      min-width: 1px !important;
+      background: var(--ov-border) !important;
+      border-radius: 1px !important;
+    }
+    .ov-tm-self {
+      position: absolute !important;
+      top: 4px !important;
+      height: 16px !important;
+      min-width: 2px !important;
+      background: var(--ov-accent) !important;
+      border-radius: 2px !important;
+      box-shadow: 0 0 6px rgba(91,140,255,.4) !important;
+      z-index: 1 !important;
+    }
+    .ov-tm-self-pending { opacity: .6 !important; }
+    #ov-panel[data-theme="light"] .ov-tm-self {
+      box-shadow: 0 0 6px rgba(37,99,235,.35) !important;
+    }
+    .ov-tm-axis {
+      display: flex !important;
+      justify-content: space-between !important;
+      font-size: calc(9px * var(--ov-font-scale,1)) !important;
+      color: var(--ov-text-ghost) !important;
+    }
+    /* Duration bar */
+    .ov-tm-dur-track {
+      height: 8px !important;
+      background: var(--ov-bg-2) !important;
+      border: 1px solid var(--ov-border-soft) !important;
+      border-radius: 999px !important;
+      overflow: hidden !important;
+      margin-bottom: 5px !important;
+    }
+    .ov-tm-dur-bar {
+      height: 100% !important;
+      background: var(--ov-accent) !important;
+      border-radius: 999px !important;
+      min-width: 2px !important;
+    }
+    .ov-tm-dur-meta {
+      display: flex !important;
+      gap: 6px !important;
+      font-size: calc(10px * var(--ov-font-scale,1)) !important;
+    }
+    .ov-tm-dur-val {
+      color: var(--ov-text) !important;
+      font-weight: 600 !important;
+    }
+    .ov-tm-dur-ctx {
+      color: var(--ov-text-ghost) !important;
     }
 
     /* ── WebSocket frames ── */
@@ -5107,6 +5537,7 @@ function activateOverlay(): void {
 function deactivateOverlay(): void {
   if (!activated) return;
   activated = false;
+  syncTimingTicker();
   // rowEventsBound needs no reset: it is keyed on the containers themselves, and
   // deactivation removes the panel, so a rebuild always gets fresh elements.
   if (clusterOutsideClickHandler) {

@@ -96,6 +96,17 @@ describe('background — navigation capture', () => {
     expect(pushed.at(-1)).toMatchObject({ id: BASE + 42 * 32 + 1, status: 200 })
   })
 
+  it('stamps each saved nav row with the worker clock it was saved at', async () => {
+    const before = Date.now()
+    fire('before', { requestId: '11', url: 'https://app.test/', method: 'GET', timeStamp: before })
+    fire('completed', { requestId: '11', statusCode: 200, timeStamp: before + 50 })
+    await settle()
+    const [row] = stored()
+    // A restored row is bounded by this, not by the reader's (possibly stepped) clock.
+    expect(row.seenAt).toBeGreaterThanOrEqual(before)
+    expect(row.seenAt).toBeLessThanOrEqual(Date.now())
+  })
+
   it('keeps the method and body across a 307', async () => {
     fire('before', { requestId: '5', url: 'https://app.test/a', method: 'POST', timeStamp: 0, requestBody: { formData: { x: ['1'] } } })
     fire('redirect', { requestId: '5', statusCode: 307, timeStamp: 1, redirectUrl: 'https://app.test/b' })
