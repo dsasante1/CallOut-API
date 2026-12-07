@@ -41,7 +41,7 @@ api-overlay-extension/
 
 The extension uses a two-script architecture — Manifest V3 keeps content scripts in an isolated world, so patching the page's own `fetch` needs a second script that lives in the page's world:
 
-1. **`injected.ts`** runs in the **page world** (same JS context as the site). It is registered in the manifest as a `"world": "MAIN"` content script at `document_start`, so it is installed synchronously before any of the page's own scripts run and sees load-time requests (this key needs Chrome 111+, hence `minimum_chrome_version`). It monkey-patches `window.fetch`, `XMLHttpRequest.prototype.open/send`, and `window.WebSocket` to intercept all outgoing network requests. When a request starts or completes, it posts a message to `window` with full metadata.
+1. **`injected.ts`** runs in the **page world** (same JS context as the site). It is registered in the manifest as a `"world": "MAIN"` content script at `document_start`, so it is installed synchronously before any of the page's own scripts run and sees load-time requests (this key needs Chrome 111+; `minimum_chrome_version` is 112 because `chrome.storage.session`, which holds the preserved log, only allows 1 MB before Chrome 112). It monkey-patches `window.fetch`, `XMLHttpRequest.prototype.open/send`, and `window.WebSocket` to intercept all outgoing network requests. When a request starts or completes, it posts a message to `window` with full metadata.
 
 2. **`content.ts`** runs in the **content script world** (isolated from the page). It listens for those `window.postMessage` events and builds the overlay panel into the page DOM. It also tracks interaction state (hover → highlight, expand/collapse rows) and responds to commands from the popup.
 

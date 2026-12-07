@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "minimum_chrome_version": "111",
+  "minimum_chrome_version": "112",
   "name": "CalloutAPI",
   "version": "1.4.2",
   "description": "See which page elements are making API calls — surfaced directly on the site.",
