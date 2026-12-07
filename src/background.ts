@@ -137,14 +137,18 @@ async function bgApplyPreserve(
 ): Promise<void> {
   const store = await getTabStore(tabId);
 
+  // Rows in the nav id range are the worker's own; the content script never
+  // sends them back, so one arriving here is forged and could later be taken
+  // for a navigation in progress (bgNavFlightFor).
   for (const r of reqs) {
-    if (typeof r?.id !== 'number') continue;
+    if (typeof r?.id !== 'number' || r.id >= BG_NAV_ID_BASE) continue;
     store.set(r.id, r);
   }
 
   for (const [idStr, deltas] of Object.entries(wsDeltas)) {
     if (!Array.isArray(deltas) || !deltas.length) continue;
     const id = Number(idStr);
+    if (id >= BG_NAV_ID_BASE) continue;
     const existing = store.get(id);
     if (!existing) continue; // delta for an unknown ws — drop (full record will arrive later)
     if (!existing.messages) existing.messages = [];
@@ -294,7 +298,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 });
 
+// Tab ids are never reused within a browser session (storage.session's life),
+// so a closed tab stays closed: a nav save still in flight when it closed (the
+// aborted request's onErrorOccurred, the second save of a redirect) must not
+// recreate its store, which nothing would ever remove.
+const bgClosedTabs = new Set<number>();
+
 chrome.tabs.onRemoved.addListener((tabId) => {
+  bgClosedTabs.add(tabId);
   for (const [rid, f] of bgNavFlights) if (f.tabId === tabId) bgNavFlights.delete(rid);
   void withTab(tabId, () => bgDropTabStore(tabId));
 });
@@ -384,7 +395,9 @@ async function bgNavSave(f: BgNavFlight): Promise<void> {
   // hasSaneTiming), on the clock that stamped it, not the reader's.
   f.rec.seenAt = Date.now();
   const rec = { ...f.rec };
+  if (bgClosedTabs.has(f.tabId)) return;
   await withTab(f.tabId, async () => {
+    if (bgClosedTabs.has(f.tabId)) return;
     const store = await getTabStore(f.tabId);
     store.set(rec.id, rec);
     trimStore(store);
@@ -399,11 +412,19 @@ async function bgNavSave(f: BgNavFlight): Promise<void> {
 // wakes for the next event with none; the rows it saved are still in the tab's
 // store, keyed by the requestId, so pick the navigation up from its latest hop.
 // Without this its row stays pending forever, and the page keeps it "measuring".
-async function bgNavFlightFor(d: { requestId: string; tabId: number }): Promise<BgNavFlight | undefined> {
+async function bgNavFlightFor(
+  d: { requestId: string; tabId: number; url?: string; initiator?: string },
+): Promise<BgNavFlight | undefined> {
   const live = bgNavFlights.get(d.requestId);
   if (live) return live;
   const n = Number(d.requestId);
-  if (d.tabId < 0 || !Number.isSafeInteger(n) || n < 0) return undefined;
+  if (d.tabId < 0 || bgClosedTabs.has(d.tabId) || !Number.isSafeInteger(n) || n < 0) return undefined;
+  // Only a navigation that touches an allowed host was ever recorded, so skip
+  // the store read (a full storage.session load on a cold worker, queued behind
+  // the tab's saves) for ordinary browsing. A redirect hop on another host with
+  // no allowed initiator isn't picked up after a restart; it stays pending.
+  const hosts = await bgGetAllowedHosts();
+  if (!bgHostAllowed(hosts, d.url) && !bgHostAllowed(hosts, d.initiator)) return undefined;
   const base = BG_NAV_ID_BASE + n * BG_NAV_MAX_HOPS;
   const latest = await withTab(d.tabId, async () => {
     const store = await getTabStore(d.tabId);
@@ -413,7 +434,7 @@ async function bgNavFlightFor(d: { requestId: string; tabId: number }): Promise<
     }
     return undefined;
   });
-  if (latest?.status !== 'pending') return undefined;
+  if (latest?.status !== 'pending' || latest.kind !== 'nav') return undefined;
   const f: BgNavFlight = { tabId: d.tabId, base, hop: latest.id - base, rec: { ...latest } };
   bgNavFlights.set(d.requestId, f);
   return f;
