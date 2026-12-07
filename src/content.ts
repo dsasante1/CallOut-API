@@ -351,7 +351,7 @@ function hydrateFromPreserved(onDone: () => void): void {
           if (isBgOwnedId(r.id) && requests.has(r.id)) continue;
           const localId = isBgOwnedId(r.id) ? r.id : nextPreservedLocalId--;
           // The store may hold rows an older build accepted unchecked.
-          const copy = { ...normalizeRowMessage(r as OverlayMessage), id: localId } as ApiRequest;
+          const copy = { ...normalizeRowMessage(r as OverlayMessage, true), id: localId } as ApiRequest;
           refreshSearchCache(copy, copy as OverlayMessage);
           if (pinnedKeys.has(pinKey(copy))) pinnedIds.add(localId);
           requests.set(localId, copy);
@@ -453,7 +453,10 @@ function bufferPreActivation(msg: OverlayMessage): void {
 function drainPreActivationBuffer(): void {
   if (!preActivationBuffer.length) return;
   const pending = preActivationBuffer.splice(0, preActivationBuffer.length);
-  for (const m of pending) handleOverlayMessage(m);
+  // One bad message must not lose the captures queued behind it.
+  for (const m of pending) {
+    try { handleOverlayMessage(m); } catch { /* drop just this one */ }
+  }
   scheduleRenderUnlessPaused();
 }
 
@@ -481,46 +484,65 @@ function applyWsFrame(msg: OverlayMessage): void {
 const ROW_KINDS: ReadonlySet<string> = new Set(['fetch', 'xhr', 'ws', 'sse', 'beacon', 'nav']);
 const TEXT_STATUSES: ReadonlySet<unknown> = new Set(['pending', 'error', 'closed', 'sent']);
 
-function headerPairsOrNull(v: unknown): HeaderPair[] | null {
-  if (!Array.isArray(v)) return null;
-  return v.filter(Array.isArray).map(([name, value]) => [String(name), String(value)] as HeaderPair);
+// Structured clone keeps strings, numbers, BigInt, Date, plain objects — and an
+// object whose toString is not callable, which makes String() throw. Only
+// primitives are turned into text; anything else becomes ''.
+function toText(v: unknown): string {
+  if (typeof v === 'string') return v;
+  if (typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint') return String(v);
+  return '';
 }
 
+function headerPairsOrNull(v: unknown): HeaderPair[] | null {
+  if (!Array.isArray(v)) return null;
+  return v.filter(Array.isArray).map(([name, value]) => [toText(name), toText(value)] as HeaderPair);
+}
+
+const num = (v: unknown): v is number => typeof v === 'number';
+
 // Row messages are page-forgeable, and every consumer assumes the types the
-// hook emits. Coerce the fields a message carries (updates are partial, so
-// absent keys stay absent) once, here, rather than guarding each reader.
-function normalizeRowMessage(raw: OverlayMessage): OverlayMessage {
-  const msg: Record<string, unknown> = { ...raw };
-  const has = (k: string): boolean => Object.prototype.hasOwnProperty.call(msg, k);
-  for (const k of ['url', 'method', 'pageUrl']) {
-    if (has(k) && typeof msg[k] !== 'string') msg[k] = msg[k] == null ? '' : String(msg[k]);
-  }
-  for (const k of ['reqBody', 'resBody']) {
-    if (has(k) && typeof msg[k] !== 'string') msg[k] = null;
-  }
-  for (const k of ['reqHeaders', 'resHeaders']) {
-    if (has(k)) msg[k] = headerPairsOrNull(msg[k]);
-  }
-  if (has('kind') && !ROW_KINDS.has(msg.kind as string)) msg.kind = 'fetch';
+// hook emits. Build a fresh object from the fields a row may carry — never a
+// copy of the message, so an own `__proto__` key, a forged search cache
+// (_lcUrl…) or _smFolded can't come along — and coerce each one present
+// (updates are partial, so absent keys stay absent). `restored` rows come from
+// the preserve store and also keep the content script's own bookkeeping.
+function normalizeRowMessage(raw: OverlayMessage, restored = false): OverlayMessage {
+  const src = raw as Record<string, unknown>;
+  const has = (k: string): boolean => Object.prototype.hasOwnProperty.call(src, k);
+  const out: Record<string, unknown> = { id: src.id };
+  for (const k of ['url', 'method', 'pageUrl']) if (has(k)) out[k] = toText(src[k]);
+  for (const k of ['reqBody', 'resBody']) if (has(k)) out[k] = typeof src[k] === 'string' ? src[k] : null;
+  for (const k of ['reqHeaders', 'resHeaders']) if (has(k)) out[k] = headerPairsOrNull(src[k]);
+  if (has('kind')) out.kind = ROW_KINDS.has(src.kind as string) ? src.kind : 'fetch';
   if (has('status')) {
-    const st = msg.status;
-    if (!(typeof st === 'number' && Number.isFinite(st)) && !TEXT_STATUSES.has(st)) msg.status = 'error';
+    const st = src.status;
+    out.status = (num(st) && Number.isFinite(st)) || TEXT_STATUSES.has(st) ? st : 'error';
   }
   // Wrong types only: odd numbers (NaN, Infinity, far future) are left to the
   // timing guards (hasSaneTiming, formatDuration), which explain them.
-  if (has('ts') && typeof msg.ts !== 'number') msg.ts = 0;
-  for (const k of ['ms', 'readTs']) {
-    if (has(k) && typeof msg[k] !== 'number') delete msg[k];
-  }
+  if (has('ts')) out.ts = num(src.ts) ? src.ts : 0;
+  for (const k of ['ms', 'readTs']) if (has(k) && num(src[k])) out[k] = src[k];
   if (has('element')) {
-    const el = msg.element as { selector?: unknown; label?: unknown } | null;
-    msg.element = el && typeof el === 'object' && typeof el.selector === 'string'
+    const el = src.element as { selector?: unknown; label?: unknown } | null;
+    out.element = el && typeof el === 'object' && typeof el.selector === 'string'
       ? { selector: el.selector, label: typeof el.label === 'string' ? el.label : '' }
       : null;
   }
-  // Only the worker writes the explanatory note on its nav rows.
-  if (!isBgOwnedId(raw.id as number)) delete msg.note;
-  return msg as OverlayMessage;
+  const worker = isBgOwnedId(src.id as number);
+  // Only the worker issues nav rows and writes their explanatory note.
+  if (worker) {
+    if (has('note')) out.note = toText(src.note);
+    if (src._liveNav === true) out._liveNav = true;
+  } else if (out.kind === 'nav') {
+    // A live update keeps the row's real kind; a restored or new row is a fetch.
+    if (restored) out.kind = 'fetch'; else delete out.kind;
+  }
+  if (restored) {
+    if (typeof src.loadToken === 'string') out.loadToken = src.loadToken;
+    for (const k of ['connectMs', 'seenAt', 'seenDocStart']) if (num(src[k])) out[k] = src[k];
+    if (Array.isArray(src.messages)) out.messages = src.messages;
+  }
+  return out as unknown as OverlayMessage;
 }
 
 // Shape the hook emits for a frame; anything else is page-forged and dropped.
@@ -595,7 +617,7 @@ function insertNewRequest(msg: OverlayMessage): void {
   fresh.connectMs = undefined;
   // Frames arrive only as __wsMsg deltas, and only the worker issues nav rows.
   fresh.messages = undefined;
-  if (!isBgOwnedId(fresh.id) && fresh.kind === 'nav') fresh.kind = 'fetch';
+  if (!isBgOwnedId(fresh.id) && (fresh.kind === 'nav' || !ROW_KINDS.has(fresh.kind))) fresh.kind = 'fetch';
   if (!isBgOwnedId(fresh.id)) delete fresh._liveNav;
   stampSeen(fresh);
   noteConnectTime(fresh, msg);
@@ -2105,7 +2127,7 @@ function detailPanelHtml(req: ApiRequest): string {
     (activeTab === 'request' && req.reqBody != null) ||
     (activeTab === 'headers' && ((req.reqHeaders?.length ?? 0) > 0 || (req.resHeaders?.length ?? 0) > 0)) ||
     (activeTab === 'timing' && req.ms != null) ||
-    (activeTab === 'frames' && (req.messages?.length ?? 0) > 0)
+    (activeTab === 'frames' && framesOf(req).length > 0)
   );
   const copyTabBtn = tabIsCopyable
     ? `<button class="ov-copy-tab-btn" data-id="${req.id}" data-tab="${activeTab}" title="Copy ${activeTab}">copy</button>`
