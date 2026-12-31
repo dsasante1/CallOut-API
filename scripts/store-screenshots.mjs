@@ -444,7 +444,9 @@ async function main() {
     const comp = await openTab(cdp, 'about:blank', { width: W, height: H });
     for (const id of shots.keys()) {
       await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/__compose?id=${id}` }, comp.session);
-      await waitFor(cdp, comp.session, `document.readyState === 'complete' && [...document.images].every(i => i.complete && i.naturalWidth)`, { label: `compose ${id}` });
+      // Match on the URL too: the previous frame is also "complete", and a check
+      // that lands before this navigation commits would capture it instead.
+      await waitFor(cdp, comp.session, `new URLSearchParams(location.search).get('id') === ${JSON.stringify(id)} && document.readyState === 'complete' && [...document.images].every(i => i.complete && i.naturalWidth)`, { label: `compose ${id}` });
       const { data } = await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 92, clip: { x: 0, y: 0, width: W, height: H, scale: 1 } }, comp.session);
       const file = path.join(OUT, `${id}.jpg`);
       writeFileSync(file, Buffer.from(data, 'base64'));

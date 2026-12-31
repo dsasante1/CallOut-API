@@ -7,6 +7,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT=$(cd ../.. && pwd)
+# Chromium's stderr is silenced below (it is noisy), so check the binary first —
+# otherwise a missing browser exits 127 with no message.
+command -v "${BROWSER:-chromium}" >/dev/null || { echo "render.sh: '${BROWSER:-chromium}' not found (set BROWSER=…)" >&2; exit 1; }
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 cp icon.svg "$tmp/full.svg"
 sed 's/viewBox="0 0 128 128"/viewBox="16 16 96 96"/' icon.svg > "$tmp/tight.svg"
