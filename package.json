@@ -7,7 +7,8 @@
     "pretest": "tsc",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:coverage": "vitest run --coverage"
+    "test:coverage": "vitest run --coverage",
+    "screenshots": "tsc && node scripts/store-screenshots.mjs"
   },
   "devDependencies": {
     "@types/chrome": "^0.0.268",
